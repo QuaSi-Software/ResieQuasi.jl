@@ -1,0 +1,185 @@
+{
+  "components": {
+    "GRSU_01": {
+      "type": "GridSupply",
+      "medium": "m_e_ac_230v",
+      "use_ambient_temperature_from_weather_file": false,
+      "control_parameters": {
+        "consider_m_el_in": true,
+        "consider_m_el_out": true,
+        "consider_m_fuel_in": true,
+        "consider_m_gas_in": true,
+        "consider_m_h2_out": true,
+        "consider_m_heat_ht_out": true,
+        "consider_m_heat_in": true,
+        "consider_m_heat_lt_out": true,
+        "consider_m_heat_out": true,
+        "consider_m_o2_out": true
+      },
+      "import_data": {
+        "node_position": {
+          "x": 221,
+          "y": 250.5
+        },
+        "node_type": "GridSupply"
+      },
+      "output_refs": {
+        "medium": "HP_01"
+      }
+    },
+    "FISI_01": {
+      "type": "FixedSink",
+      "constant_demand": 0,
+      "constant_temperature": 55,
+      "medium": "m_h_w_ht1",
+      "control_parameters": {
+        "consider_m_el_in": true,
+        "consider_m_el_out": true,
+        "consider_m_fuel_in": true,
+        "consider_m_gas_in": true,
+        "consider_m_h2_out": true,
+        "consider_m_heat_ht_out": true,
+        "consider_m_heat_in": true,
+        "consider_m_heat_lt_out": true,
+        "consider_m_heat_out": true,
+        "consider_m_o2_out": true
+      },
+      "import_data": {
+        "node_position": {
+          "x": 593.5,
+          "y": 268
+        },
+        "node_type": "FixedSink"
+      },
+      "output_refs": {}
+    },
+    "GHC_01": {
+      "type": "GeothermalHeatCollector",
+      "considered_soil_depth": 50,
+      "max_output_power": 75,
+      "model_type": "detailed",
+      "number_of_pipes": 3,
+      "pipe_length": 400,
+      "regeneration": false,
+      "soil_density": 900,
+      "soil_heat_conductivity": 1.84,
+      "soil_specific_heat_capacity": 2333.3,
+      "start_temperature_fluid_and_pipe": 15.5,
+      "undisturbed_ground_temperature": 10,
+      "use_ambient_temperature_from_weather_file": true,
+      "use_dynamic_fluid_properties": false,
+      "use_global_solar_radiation_from_weather_file": true,
+      "use_infrared_sky_radiation_from_weather_file": true,
+      "control_parameters": {
+        "consider_m_el_in": true,
+        "consider_m_el_out": true,
+        "consider_m_fuel_in": true,
+        "consider_m_gas_in": true,
+        "consider_m_h2_out": true,
+        "consider_m_heat_ht_out": true,
+        "consider_m_heat_in": true,
+        "consider_m_heat_lt_out": true,
+        "consider_m_heat_out": true,
+        "consider_m_o2_out": true
+      },
+      "import_data": {
+        "node_position": {
+          "x": 205.5,
+          "y": 364
+        },
+        "node_type": "GeothermalHeatCollector"
+      },
+      "output_refs": {
+        "m_heat_out": "HP_01"
+      }
+    },
+    "HP_01": {
+      "type": "HeatPump",
+      "consider_icing": false,
+      "has_secondary_interface": false,
+      "power_th": 22000,
+      "control_parameters": {
+        "consider_m_el_in": true,
+        "consider_m_el_out": true,
+        "consider_m_fuel_in": true,
+        "consider_m_gas_in": true,
+        "consider_m_h2_out": true,
+        "consider_m_heat_ht_out": true,
+        "consider_m_heat_in": true,
+        "consider_m_heat_lt_out": true,
+        "consider_m_heat_out": true,
+        "consider_m_o2_out": true
+      },
+      "import_data": {
+        "node_position": {
+          "x": 455,
+          "y": 284.5
+        },
+        "node_type": "HeatPump"
+      },
+      "output_refs": {
+        "m_heat_out": "FISI_01"
+      }
+    }
+  },
+  "groups": [],
+  "mediums": [
+    [
+      "m_e_ac_230v",
+      "#ffee00"
+    ],
+    [
+      "m_h_w_lt1",
+      "#ff6c6c"
+    ],
+    [
+      "m_h_w_ht1",
+      "#940000"
+    ],
+    [
+      "m_c_g_h2",
+      "#00d346"
+    ],
+    [
+      "m_c_g_o2",
+      "#ff0000"
+    ],
+    [
+      "m_c_g_natgas",
+      "#6e00d4"
+    ]
+  ],
+  "io_settings": {
+    "auxiliary_info": false,
+    "auxiliary_plots": true,
+    "csv_output_weather": false,
+    "enable_plot_downsampling": true,
+    "output_economic_csv": true,
+    "output_emissions_csv": true,
+    "output_parameter_study_csv": true,
+    "output_parameter_study_plots": true,
+    "plot_economic_cashflows": true,
+    "plot_economic_present_values": true,
+    "plot_emission_results": true,
+    "plot_price_and_emission_profiles": false,
+    "plot_weather_data": false,
+    "show_detailed_errors": false,
+    "write_csv_continuously": false,
+    "write_parameter_study_csv_continuously": false,
+    "write_summary_csv": true
+  },
+  "simulation_parameters": {
+    "end": "31.12.2050 23:45",
+    "force_profiles_to_repeat": true,
+    "start": "01.01.2024 00:00",
+    "start_date_format": "dd.mm.yyyy HH:MM",
+    "weather_file_path": "./profiles/weather/TRY2015_Stuttgart.epw"
+  },
+  "economic_parameters": {
+    "calculate_economy": false
+  },
+  "emissions_parameters": {
+    "calculate_emissions": false,
+    "include_embodied_emissions": true
+  }
+}
