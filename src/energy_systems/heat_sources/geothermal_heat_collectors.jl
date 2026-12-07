@@ -1566,14 +1566,19 @@ function calculate_new_temperature_field!(unit::GeothermalHeatCollector, q_in_ou
     # advance
     unit.t1 .= unit.t2
 end
-
+#neu
 function plot_optional_figures_begin(unit::GeothermalHeatCollector,
                                      output_path::String,
                                      output_formats::Vector{String},
                                      sim_params::Dict{String,Any})
-    # plot mesh of geothermal collector
-    x_positions = cumsum([0; unit.dx])
-    y_positions = cumsum([0; unit.dy]) .* (-1)
+
+    # Calculate grid boundary coordinates.
+    x_positions = [0.0; cumsum(unit.dx)]
+    y_positions = [0.0; cumsum(unit.dy)] .* (-1)
+
+    # ---------------------------------------------------------
+    # 1. Existing static mesh plot (PNG, etc.)
+    # ---------------------------------------------------------
 
     plt = plot(;
                title="Mesh of the collector at \"$(unit.accuracy_mode)\"\n" *
@@ -1593,21 +1598,114 @@ function plot_optional_figures_begin(unit::GeothermalHeatCollector,
 
     # Draw vertical lines
     for x in x_positions
-        Plots.plot!(plt, [x, x], [y_positions[1], y_positions[end]]; color=:black, linewidth=1)
+        Plots.plot!(plt,
+                    [x, x],
+                    [y_positions[1], y_positions[end]];
+                    color=:black,
+                    linewidth=1)
     end
 
     # Draw horizontal lines
     for y in y_positions
-        Plots.plot!(plt, [x_positions[1], x_positions[end]], [y, y]; color=:black, linewidth=1)
+        Plots.plot!(plt,
+                    [x_positions[1], x_positions[end]],
+                    [y, y];
+                    color=:black,
+                    linewidth=1)
     end
 
     fig_name = "collector_simulation_mesh_$(unit.uac)"
+
+    # Save the existing output formats (e.g. PNG).
     for output_format in output_formats
-        savefig(plt, auxiliary_plot_path(output_path, fig_name * "." * output_format, sim_params))
+        savefig(
+            plt,
+            auxiliary_plot_path(
+                output_path,
+                fig_name * "." * output_format,
+                sim_params
+            )
+        )
     end
+
+    # ---------------------------------------------------------
+    # 2. Additional interactive HTML mesh plot using PlotlyJS
+    # ---------------------------------------------------------
+
+    # Use positive depth coordinates.
+    x_boundaries = x_positions
+    y_boundaries = abs.(y_positions)
+
+    # Build one trace containing all grid lines.
+    # Missing values separate individual lines.
+    x_grid = Union{Missing,Float64}[]
+    y_grid = Union{Missing,Float64}[]
+
+    # Vertical grid lines
+    for x in x_boundaries
+        append!(x_grid, [x, x, missing])
+        append!(y_grid, [0.0, y_boundaries[end], missing])
+    end
+
+    # Horizontal grid lines
+    for y in y_boundaries
+        append!(x_grid, [0.0, x_boundaries[end], missing])
+        append!(y_grid, [y, y, missing])
+    end
+
+    # Create PlotlyJS line trace.
+    mesh_trace = PlotlyJS.scatter(;
+        x=x_grid,
+        y=y_grid,
+        mode="lines",
+        line=PlotlyJS.attr(;
+            color="black",
+            width=1
+        ),
+        connectgaps=false,
+        hoverinfo="skip",
+        showlegend=false,
+        name="Grid"
+    )
+
+    # Define interactive plot layout.
+    mesh_layout = PlotlyJS.Layout(;
+        title_text="Mesh of the collector $(unit.uac)",
+        xaxis=PlotlyJS.attr(;
+            title="Horizontal dimension [m]",
+            range=[0.0, x_boundaries[end]],
+            zeroline=false
+        ),
+        yaxis=PlotlyJS.attr(;
+            title="Depth [m]",
+            range=[y_boundaries[end], 0.0],
+            scaleanchor="x",
+            scaleratio=1,
+            zeroline=false
+        ),
+        width=900,
+        height=1200,
+        template=PlotlyJS.templates.plotly_white
+    )
+
+    # Create PlotlyJS figure.
+    mesh_plot = PlotlyJS.Plot([mesh_trace], mesh_layout)
+
+    # Define HTML output path.
+    mesh_html_path = auxiliary_plot_path(
+        output_path,
+        fig_name * ".html",
+        sim_params
+    )
+
+    # Export interactive HTML file.
+    PlotlyJS.savefig(mesh_plot, mesh_html_path)
+
+    println("Interactive mesh exported to: ", mesh_html_path)
 
     return true
 end
+#neu ende
 #neu
 
 function write_final_temperature_csv(
