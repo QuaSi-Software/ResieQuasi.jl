@@ -55,7 +55,7 @@
     },
     "GHC_01": {
       "type": "GeothermalHeatCollector",
-      "considered_soil_depth": 50,
+      "considered_soil_depth": 10,
       "max_output_power": 75,
       "model_type": "detailed",
       "number_of_pipes": 3,
@@ -64,6 +64,36 @@
       "soil_density": 900,
       "soil_heat_conductivity": 1.84,
       "soil_specific_heat_capacity": 2333.3,
+      "soil_layers_depths": [
+          0.0,
+          5.0,
+          10.0
+      ],
+
+      "soil_layers_density": [
+          900.0,
+          900.0
+      ],
+
+      "soil_layers_cp": [
+          2333.3,
+          2333.3
+      ],
+
+      "soil_layers_cp_frozen": [
+          2333.3,
+          2333.3
+      ],
+
+      "soil_layers_k": [
+          1.84,
+          1.84
+      ],
+
+      "soil_layers_k_frozen": [
+          1.84,
+          1.84
+      ],
       "start_temperature_fluid_and_pipe": 15.5,
       "undisturbed_ground_temperature": 10,
       "use_ambient_temperature_from_weather_file": true,
@@ -169,7 +199,7 @@
     "write_summary_csv": true
   },
   "simulation_parameters": {
-    "end": "31.12.2050 23:45",
+    "end": "31.12.2024 23:45",
     "force_profiles_to_repeat": true,
     "start": "01.01.2024 00:00",
     "start_date_format": "dd.mm.yyyy HH:MM",

@@ -992,7 +992,11 @@ function init_from_params(x::Type{GeothermalHeatCollector}, uac::String, params:
             params["soil_heat_conductivity"],
             params["soil_heat_conductivity_frozen"],
             Array{Float64}(undef, 0), # soil_density_vector
-            # neu
+            #neu
+            # Existing scalar parameter
+            params["soil_specific_enthalpy_of_fusion"],
+
+            # New layer input parameters
             Float64.(params["soil_layers_depths"]),
             Float64.(params["soil_layers_density"]),
             Float64.(params["soil_layers_cp"]),
@@ -1000,17 +1004,18 @@ function init_from_params(x::Type{GeothermalHeatCollector}, uac::String, params:
             Float64.(params["soil_layers_k"]),
             Float64.(params["soil_layers_k_frozen"]),
 
+            # New material vectors, filled during initialise!
             Float64[], # soil_cp_vector
             Float64[], # soil_cp_frozen_vector
             Float64[], # soil_k_vector
             Float64[], # soil_k_frozen_vector
-        
-            # neu ende
-            params["soil_specific_enthalpy_of_fusion"],
+
+            # Existing parameters
             params["phase_change_upper_boundary_temperature"],
             params["phase_change_lower_boundary_temperature"],
             params["surface_convective_heat_transfer_coefficient"],
             params["surface_reflection_factor"],
+            #neu ende
             Array{Float64}(undef, 0, 0), # t1
             Array{Float64}(undef, 0, 0), # t2
             Array{Float64}(undef, 0, 0), # cp
@@ -1128,7 +1133,27 @@ function initialise!(unit::GeothermalHeatCollector, sim_params::Dict{String,Any}
     for y in 1:(length(unit.dy) - 1)
         push!(unit.dy_mesh, (unit.dy[y] + unit.dy[y + 1]) / 2)
     end
+    #neu
+    # Normalize layer depths
+    unit.soil_layers_depths = normalise_soil_layer_depths(
+        unit.soil_layers_depths,
+        unit.considered_soil_depth
+    )
 
+    # Align vertical control-volume faces with soil layer interfaces
+    unit.dy, y_pipe_node_num = split_mesh_at_depths(
+        unit.dy,
+        y_pipe_node_num,
+        unit.soil_layers_depths
+    )    
+    #neu ende
+    #neu
+    empty!(unit.dy_mesh)
+
+    for y in 1:(length(unit.dy) - 1)
+        push!(unit.dy_mesh, (unit.dy[y] + unit.dy[y + 1]) / 2)
+    end
+    #neu ende
     # dx_mesh holds the delta between the nodes, while dx is the x-width assigned to each node 
     unit.dx = create_mesh_x(min_mesh_width,
                             max_mesh_width,
@@ -1197,23 +1222,193 @@ function initialise!(unit::GeothermalHeatCollector, sim_params::Dict{String,Any}
                                      unit.dy[unit.fluid_node_y_idx + 1]) -
                                     (0.5 * pi * unit.pipe_radius_outer^2)) * unit.dz                        # 1/2 cross section of pipe
 
-    # set soil density. currently only homogenous soil is considered, but more layers are possible
-    unit.soil_density_vector = fill(unit.soil_density, n_nodes_y)
+# Allocate material properties per vertical control volume
+#neu
+    unit.soil_density_vector = zeros(Float64, n_nodes_y)
+    unit.soil_cp_vector = zeros(Float64, n_nodes_y)
+    unit.soil_cp_frozen_vector = zeros(Float64, n_nodes_y)
+    unit.soil_k_vector = zeros(Float64, n_nodes_y)
+    unit.soil_k_frozen_vector = zeros(Float64, n_nodes_y)
 
-    # calculate soil weight of the soil around each node
-    unit.soil_weight = fill(0.0, n_nodes_y, n_nodes_x)
+    # Determine the depth of each control-volume centre.
+    y_centers = unit.dy[1] / 2
+
+    for h in 1:n_nodes_y
+        if h > 1
+            y_centers += unit.dy_mesh[h - 1]
+        end
+
+        rho, cp, cp_frozen, k, k_frozen =
+            soil_props_at_depth(unit, y_centers)
+
+        unit.soil_density_vector[h] = rho
+        unit.soil_cp_vector[h] = cp
+        unit.soil_cp_frozen_vector[h] = cp_frozen
+        unit.soil_k_vector[h] = k
+        unit.soil_k_frozen_vector[h] = k_frozen
+    end
+
+    # Calculate density * control-volume volume.
+    unit.soil_weight = zeros(Float64, n_nodes_y, n_nodes_x)
+
     for h in 1:n_nodes_y
         for i in 1:n_nodes_x
-            unit.soil_weight[h, i] = unit.soil_density_vector[h] * unit.dz * unit.dx[i] * unit.dy[h]
+            unit.soil_weight[h, i] =
+                unit.soil_density_vector[h] *
+                unit.dz * unit.dx[i] * unit.dy[h]
         end
     end
 
-    # specific heat capacity for each node needed, because of apparent heat capacity method.
-    unit.cp = fill(unit.soil_specific_heat_capacity, n_nodes_y, n_nodes_x)
-
+    # Keep the existing cp matrix consistent with the new layer properties.
+    unit.cp = repeat(
+        reshape(unit.soil_cp_vector, n_nodes_y, 1),
+        1,
+        n_nodes_x
+    )
+#neu ende
     # vector to hold the results of the temperatures for each node in each simulation time step
     unit.temp_field_output = zeros(Float64, sim_params["number_of_time_steps_output"], n_nodes_y, n_nodes_x)
 end
+
+#neu
+function normalise_soil_layer_depths(
+    depths::Vector{Float64},
+    total_depth::Float64
+)
+    if isempty(depths)
+        return [0.0, total_depth]
+    end
+
+    result = copy(depths)
+
+    # The first layer must start at the ground surface.
+    if !isapprox(result[1], 0.0; atol=1e-10)
+        throw(ArgumentError(
+            "`soil_layers_depths` must start at 0.0 m."
+        ))
+    end
+
+    # Layer boundaries must be strictly increasing.
+    if any(diff(result) .<= 0.0)
+        throw(ArgumentError(
+            "`soil_layers_depths` must be strictly increasing."
+        ))
+    end
+
+    # Extend the last layer to the lower simulation boundary.
+    if result[end] < total_depth
+        push!(result, total_depth)
+    elseif result[end] > total_depth
+        throw(ArgumentError(
+            "`soil_layers_depths` must not exceed considered_soil_depth."
+        ))
+    end
+
+    return result
+end
+
+function soil_layer_value(
+    values::Vector{Float64},
+    layer_idx::Int,
+    fallback::Float64
+)
+    if isempty(values)
+        return fallback
+    end
+
+    return values[min(layer_idx, length(values))]
+end
+
+function soil_props_at_depth(
+    unit::GeothermalHeatCollector,
+    z::Float64
+)
+    depths = unit.soil_layers_depths
+
+    layer_idx = searchsortedlast(depths, z)
+    layer_idx = clamp(layer_idx, 1, length(depths) - 1)
+
+    rho = soil_layer_value(
+        unit.soil_layers_density,
+        layer_idx,
+        unit.soil_density
+    )
+
+    cp = soil_layer_value(
+        unit.soil_layers_cp,
+        layer_idx,
+        unit.soil_specific_heat_capacity
+    )
+
+    cp_frozen = soil_layer_value(
+        unit.soil_layers_cp_frozen,
+        layer_idx,
+        unit.soil_specific_heat_capacity_frozen
+    )
+
+    k = soil_layer_value(
+        unit.soil_layers_k,
+        layer_idx,
+        unit.soil_heat_conductivity
+    )
+
+    k_frozen = soil_layer_value(
+        unit.soil_layers_k_frozen,
+        layer_idx,
+        unit.soil_heat_conductivity_frozen
+    )
+
+    return rho, cp, cp_frozen, k, k_frozen
+end
+#neu ende
+#neu
+function split_mesh_at_depths(
+    dy::Vector{Float64},
+    y_pipe_node_num::Int,
+    layer_depths::Vector{Float64}
+)
+    faces = vcat(0.0, cumsum(dy))
+
+    new_dy = Float64[]
+    new_pipe_node_num = y_pipe_node_num
+
+    # Only internal layer boundaries are relevant.
+    boundaries = layer_depths[2:end-1]
+
+    for h in eachindex(dy)
+        left = faces[h]
+        right = faces[h + 1]
+
+        # Find all layer boundaries strictly inside this control volume.
+        cuts = sort([
+            d for d in boundaries
+            if left + 1e-10 < d < right - 1e-10
+        ])
+
+        if !isempty(cuts) &&
+            (y_pipe_node_num - 1 <= h <= y_pipe_node_num + 1)
+
+            throw(ArgumentError(
+            "A soil layer boundary intersects the pipe control-volume region. " *
+            "Move the layer boundary outside the three pipe rows."
+            ))
+        end
+
+        # Split the control volume at the interfaces.
+        local_faces = vcat(left, cuts, right)
+        local_widths = diff(local_faces)
+
+        append!(new_dy, local_widths)
+
+        # The pipe node index must move if cells above it were inserted.
+        if h < y_pipe_node_num
+            new_pipe_node_num += length(local_widths) - 1
+        end
+    end
+
+    return new_dy, new_pipe_node_num
+end
+#neu ende
 
 """ 
     create_mesh_y(min_mesh_width, max_mesh_width, expansion_factor, pipe_laying_depth,
@@ -1426,37 +1621,71 @@ function calculate_new_temperature_field!(unit::GeothermalHeatCollector, q_in_ou
         end
     end
 
-    function c_sensible(unit::GeothermalHeatCollector, T::Float64)
-        # linear blend of sensible cp across the interval
+    #neu
+    function c_sensible(
+        unit::GeothermalHeatCollector,
+        h::Int,
+        T::Float64
+    )
         T0 = unit.phase_change_lower_boundary_temperature
         T1 = unit.phase_change_upper_boundary_temperature
+
+        cp_frozen = unit.soil_cp_frozen_vector[h]
+        cp_unfrozen = unit.soil_cp_vector[h]
+
         if T <= T0
-            return unit.soil_specific_heat_capacity_frozen
+            return cp_frozen
         elseif T >= T1
-            return unit.soil_specific_heat_capacity
+            return cp_unfrozen
         else
             w = (T - T0) / (T1 - T0)
-            return (1.0 - w) * unit.soil_specific_heat_capacity_frozen + w * unit.soil_specific_heat_capacity
+
+            return (1.0 - w) * cp_frozen +
+                w * cp_unfrozen
         end
     end
+    #neu ende
 
     # evaluate conductivity at given temperature
-    function k_from_T(unit::GeothermalHeatCollector, T::Float64)
+    #neu
+    function k_from_T(
+        unit::GeothermalHeatCollector,
+        h::Int,
+        T::Float64
+    )
         T0 = unit.phase_change_lower_boundary_temperature
         T1 = unit.phase_change_upper_boundary_temperature
+
+        k_unfrozen = unit.soil_k_vector[h]
+        k_frozen = unit.soil_k_frozen_vector[h]
+
         if T >= T1
-            return unit.soil_heat_conductivity
+            return k_unfrozen
         elseif T <= T0
-            return unit.soil_heat_conductivity_frozen
+            return k_frozen
         else
             f = (T1 - T) / (T1 - T0)
-            return unit.soil_heat_conductivity * (1.0 - f) + unit.soil_heat_conductivity_frozen * f
+
+            return k_unfrozen * (1.0 - f) +
+                k_frozen * f
         end
     end
+    #neu ende
+    #neu
+    function k_between(
+        unit::GeothermalHeatCollector,
+        Tmat::AbstractMatrix,
+        h1::Int,
+        i1::Int,
+        h2::Int,
+        i2::Int
+    )
+        k1 = k_from_T(unit, h1, Tmat[h1, i1])
+        k2 = k_from_T(unit, h2, Tmat[h2, i2])
 
-    function k_between(unit::GeothermalHeatCollector, Tmat::AbstractMatrix, h1::Int, i1::Int, h2::Int, i2::Int)
-        return (k_from_T(unit, Tmat[h1, i1]) + k_from_T(unit, Tmat[h2, i2])) / 2.0
+        return (k1 + k2) / 2.0
     end
+    #neun ende
 
     # write output
     if sim_params["current_date"] >= sim_params["start_date_output"]
@@ -1514,8 +1743,10 @@ function calculate_new_temperature_field!(unit::GeothermalHeatCollector, q_in_ou
                 end
 
                 # Capacity term (apparent cp)
-                c_eff = c_sensible(unit, T_guess[h, i]) +
+                #neu
+                c_eff = c_sensible(unit, h, T_guess[h, i]) +
                         unit.soil_specific_enthalpy_of_fusion * dliquid_dT(unit, T_guess[h, i])
+                #neu ende
                 C = c_eff * unit.soil_weight[h, i]  # [J/K] for the control volume
                 aP = C / sim_params["time_step_seconds"]
                 rhs = aP * T_old[h, i]
@@ -1633,7 +1864,9 @@ function calculate_new_temperature_field!(unit::GeothermalHeatCollector, q_in_ou
     else
         unit.alpha_fluid_pipe, unit.fluid_reynolds_number = calculate_alpha_pipe(unit, q_in_out,
                                                                                  sim_params["wh_to_watts"])
-        k_loc = k_from_T(unit, unit.t2[hpipe, 2])
+        #neu
+        k_loc = k_from_T(unit, hpipe, unit.t2[hpipe, 2])
+        #neu ende
         k_eff = 1.0 / (unit.pipe_d_o / (unit.alpha_fluid_pipe * unit.pipe_d_i) +
                        (log(unit.pipe_d_o / unit.pipe_d_i) * unit.pipe_d_o) / (2.0 * unit.pipe_heat_conductivity) +
                        unit.dx_mesh[2] / (2.0 * k_loc))
