@@ -1608,7 +1608,147 @@ function plot_optional_figures_begin(unit::GeothermalHeatCollector,
 
     return true
 end
+#neu
 
+function write_final_temperature_csv(
+    unit::GeothermalHeatCollector,
+    output_path::String
+    )
+
+    # Calculate spatial coordinates.
+    # Use the same coordinates as in the temperature plot.
+    x_abs = [0.0; cumsum(unit.dx_mesh)]
+    y_abs = [unit.dy[1] / 2; cumsum(unit.dy_mesh)]
+
+    # Check dimensions of temperature field.
+    if size(unit.t1) != (length(y_abs), length(x_abs))
+        error(
+            "Temperature field dimensions do not match mesh coordinates."
+        )
+    end
+
+    # Check dimensions of soil density vector.
+    if length(unit.soil_density_vector) != length(y_abs)
+        error(
+            "Soil density vector dimensions do not match mesh coordinates."
+        )
+    end
+
+    # Create output directory if necessary.
+    mkpath(output_path)
+
+    # Define output filename.
+    csv_name =
+        "geothermal_collector_final_temperature_$(unit.uac).csv"
+
+    csv_path = joinpath(output_path, csv_name)
+
+    # Write CSV file.
+    open(csv_path, "w") do io
+
+        # Header
+        #println(
+        #    io,
+        #    "row_index;column_index;x_m;depth_m;" *
+        #    "temperature_C;density_kg_m3;" *
+        #    "cp_unfrozen_J_kgK;cp_frozen_J_kgK;" *
+        #    "k_unfrozen_W_mK;k_frozen_W_mK"
+        #)
+
+        println(
+            io,
+            "row_index;column_index;x_m;depth_m;" *
+            "temperature_C"
+        )
+
+        # Write one row per grid cell.
+        for h in eachindex(y_abs)
+
+            depth = y_abs[h]
+
+            for i in eachindex(x_abs)
+
+                #println(
+                #    io,
+                #    h, ";",
+                #    i, ";",
+                #    x_abs[i], ";",
+                #    depth, ";",
+                #    unit.t1[h, i], ";",
+                #    unit.soil_density_vector[h], ";",
+                #    unit.soil_specific_heat_capacity, ";",
+                #    unit.soil_specific_heat_capacity_frozen, ";",
+                #    unit.soil_heat_conductivity, ";",
+                #    unit.soil_heat_conductivity_frozen
+                #)
+
+                println(
+                    io,
+                    h, ";",
+                    i, ";",
+                    x_abs[i], ";",
+                    depth, ";",
+                    unit.t1[h, i]
+                )
+
+            end
+        end
+    end
+
+    println("Final temperature field exported to: ", csv_path)
+
+    return csv_path
+end
+
+#neu ende
+#übergang
+function write_y_grid_boundaries_csv(
+    unit::GeothermalHeatCollector,
+    output_path::String
+    )
+
+    # Calculate the element boundaries in y-direction.
+    # unit.dy contains the height of each grid element.
+    y_boundaries = [0.0; cumsum(unit.dy)]
+
+    # Create output directory if necessary.
+    mkpath(output_path)
+
+    # Define output filename.
+    csv_name =
+        "geothermal_collector_y_grid_boundaries_$(unit.uac).csv"
+
+    csv_path = joinpath(output_path, csv_name)
+
+    # Write CSV file.
+    open(csv_path, "w") do io
+
+        println(
+            io,
+            "boundary_index;depth_m;cell_above;cell_below"
+        )
+
+        for j in eachindex(y_boundaries)
+
+            # Identify the grid cells adjacent to this boundary.
+            cell_above = j == 1 ? "" : string(j - 1)
+            cell_below = j > length(unit.dy) ? "" : string(j)
+
+            println(
+                io,
+                j - 1, ";",
+                y_boundaries[j], ";",
+                cell_above, ";",
+                cell_below
+            )
+        end
+    end
+
+    println("Y-grid boundaries exported to: ", csv_path)
+
+    return csv_path
+end
+#übergang ende
 function plot_optional_figures_end(unit::GeothermalHeatCollector,
                                    sim_params::Dict{String,Any}, output_path::String,
                                    io_settings::Dict{String,Any})::Bool
@@ -1695,7 +1835,14 @@ function plot_optional_figures_end(unit::GeothermalHeatCollector,
                      temps_surface,
                      base_plot,
                      sim_params)
-
+    #neu
+    # Export final temperature distribution as CSV
+    write_final_temperature_csv(unit, output_path)
+    #neu ende
+    #übergang
+    # Export grid boundaries in y-direction
+    write_y_grid_boundaries_csv(unit, output_path)
+    #übergang ende
     return true
 end
 

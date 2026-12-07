@@ -1927,7 +1927,99 @@ function plot_optional_figures_begin(unit::GeothermalHeatCollector,
 
     return true
 end
+#neu
+function write_final_temperature_csv(
+    unit::GeothermalHeatCollector,
+    output_path::String
+    )
 
+    # Calculate spatial coordinates.
+    # Use the same coordinates as in the temperature plot.
+    x_abs = [0.0; cumsum(unit.dx_mesh)]
+    y_abs = [unit.dy[1] / 2; cumsum(unit.dy_mesh)]
+
+    # Check dimensions of temperature field.
+    if size(unit.t1) != (length(y_abs), length(x_abs))
+        error(
+            "Temperature field dimensions do not match mesh coordinates."
+        )
+    end
+
+    # Create output directory if necessary.
+    mkpath(output_path)
+
+    # Define output filename.
+    csv_name =
+        "geothermal_collector_final_temperature_$(unit.uac).csv"
+
+    csv_path = joinpath(output_path, csv_name)
+
+    # Write CSV file.
+    open(csv_path, "w") do io
+
+        # Header
+        #println(
+        #    io,
+        #    "row_index;column_index;x_m;depth_m;" *
+        #    "temperature_C;soil_layer;density_kg_m3;" *
+        #    "cp_unfrozen_J_kgK;cp_frozen_J_kgK;" *
+        #    "k_unfrozen_W_mK;k_frozen_W_mK"
+        #)
+
+        println(
+            io,
+            "row_index;column_index;x_m;depth_m;" *
+            "temperature_C;soil_layer"
+        )
+
+        # Write one row per grid cell.
+        for h in eachindex(y_abs)
+
+            depth = y_abs[h]
+
+            # Determine soil layer.
+            layer_idx = clamp(
+                searchsortedlast(unit.soil_layers_depths, depth),
+                1,
+                length(unit.soil_layers_depths) - 1
+            )
+
+            for i in eachindex(x_abs)
+
+                #println(
+                #    io,
+                #    h, ",",
+                #    i, ",",
+                #    x_abs[i], ",",
+                #    depth, ",",
+                #    unit.t1[h, i], ",",
+                #    layer_idx, ",",
+                #    unit.soil_density_vector[h], ",",
+                #    unit.soil_cp_vector[h], ",",
+                #    unit.soil_cp_frozen_vector[h], ",",
+                #    unit.soil_k_vector[h], ",",
+                #    unit.soil_k_frozen_vector[h]
+                #)
+
+                println(
+                    io,
+                    h, ";",
+                    i, ";",
+                    x_abs[i], ";",
+                    depth, ";",
+                    unit.t1[h, i], ";",
+                    layer_idx
+                )
+
+            end
+        end
+    end
+
+    println("Final temperature field exported to: ", csv_path)
+
+    return csv_path
+end
+# neu ende
 function plot_optional_figures_end(unit::GeothermalHeatCollector,
                                    sim_params::Dict{String,Any}, output_path::String,
                                    io_settings::Dict{String,Any})::Bool
@@ -1974,6 +2066,10 @@ function plot_optional_figures_end(unit::GeothermalHeatCollector,
 
     fig_name = "geothermal_collector_temperature_distribution_$(unit.uac).html"
     save_html_slider(joinpath(output_path, fig_name), temps_sorted, base_plot, sim_params)
+    #neu
+    # Export final temperature distribution as CSV
+    write_final_temperature_csv(unit, output_path)
+    #neu ende
 
     return true
 end

@@ -63,10 +63,12 @@
       "regeneration": false,
       "soil_density": 900,
       "soil_heat_conductivity": 1.84,
+      "soil_heat_conductivity_frozen": 1.84,
       "soil_specific_heat_capacity": 2333.3,
+      "soil_specific_heat_capacity_frozen": 2333.3,
       "soil_layers_depths": [
           0.0,
-          5.0,
+          5.912,
           10.0
       ],
 

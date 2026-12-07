@@ -2707,8 +2707,8 @@ include("storage/battery.jl")
 include("storage/buffer_tank.jl")
 include("storage/seasonal_thermal_storage.jl")
 include("heat_sources/geothermal_probes.jl")
-#include("heat_sources/geothermal_heat_collectors_testerweiterung.jl") # neu
-include("heat_sources/geothermal_heat_collectors.jl")
+include("heat_sources/geothermal_heat_collectors_testerweiterung.jl") # neu
+#include("heat_sources/geothermal_heat_collectors.jl")
 include("heat_sources/solarthermal_collector.jl")
 include("heat_sources/generic_heat_source.jl")
 include("electric_producers/chpp.jl")
