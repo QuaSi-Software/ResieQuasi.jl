@@ -68,33 +68,39 @@
       "soil_specific_heat_capacity_frozen": 2333.3,
       "soil_layers_depths": [
           0.0,
-          5.912,
-          10.0
+          3.5,
+          43.5,
+          50
       ],
 
       "soil_layers_density": [
+          2100.0,
           900.0,
-          900.0
+          2650.0
       ],
 
       "soil_layers_cp": [
+          2400000.0,
           2333.3,
-          2333.3
+          2750000.0
       ],
 
       "soil_layers_cp_frozen": [
+          2400000.0,
           2333.3,
-          2333.3
+          2750000.0
       ],
 
       "soil_layers_k": [
+          1.8,
           1.84,
-          1.84
+          2.35
       ],
 
       "soil_layers_k_frozen": [
+          1.8,
           1.84,
-          1.84
+          2.35
       ],
       "start_temperature_fluid_and_pipe": 15.5,
       "undisturbed_ground_temperature": 10,

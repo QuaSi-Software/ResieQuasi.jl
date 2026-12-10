@@ -4,6 +4,7 @@ using Plots: Plots, plot, savefig
 using ..PlotUtils
 using SparseArrays
 using LinearAlgebra
+using Dates #neu
 
 #! format: off
 const GEOTHERMAL_HEAT_COLLECTOR_COMPONENT_PARAMETERS = Dict(
@@ -2027,9 +2028,11 @@ function plot_optional_figures_begin(unit::GeothermalHeatCollector,
 end
 #neu ende
 #neu
-function write_final_temperature_csv(
+function write_temperature_field_csv(
     unit::GeothermalHeatCollector,
-    output_path::String
+    output_path::String,
+    temperature_field::AbstractMatrix{<:Real},
+    csv_name::String
     )
 
     # Calculate spatial coordinates.
@@ -2038,7 +2041,7 @@ function write_final_temperature_csv(
     y_abs = [unit.dy[1] / 2; cumsum(unit.dy_mesh)]
 
     # Check dimensions of temperature field.
-    if size(unit.t1) != (length(y_abs), length(x_abs))
+    if size(temperature_field) != (length(y_abs), length(x_abs))
         error(
             "Temperature field dimensions do not match mesh coordinates."
         )
@@ -2047,24 +2050,12 @@ function write_final_temperature_csv(
     # Create output directory if necessary.
     mkpath(output_path)
 
-    # Define output filename.
-    csv_name =
-        "geothermal_collector_final_temperature_$(unit.uac).csv"
-
     csv_path = joinpath(output_path, csv_name)
 
     # Write CSV file.
     open(csv_path, "w") do io
 
         # Header
-        #println(
-        #    io,
-        #    "row_index;column_index;x_m;depth_m;" *
-        #    "temperature_C;soil_layer;density_kg_m3;" *
-        #    "cp_unfrozen_J_kgK;cp_frozen_J_kgK;" *
-        #    "k_unfrozen_W_mK;k_frozen_W_mK"
-        #)
-
         println(
             io,
             "row_index;column_index;x_m;depth_m;" *
@@ -2085,28 +2076,13 @@ function write_final_temperature_csv(
 
             for i in eachindex(x_abs)
 
-                #println(
-                #    io,
-                #    h, ",",
-                #    i, ",",
-                #    x_abs[i], ",",
-                #    depth, ",",
-                #    unit.t1[h, i], ",",
-                #    layer_idx, ",",
-                #    unit.soil_density_vector[h], ",",
-                #    unit.soil_cp_vector[h], ",",
-                #    unit.soil_cp_frozen_vector[h], ",",
-                #    unit.soil_k_vector[h], ",",
-                #    unit.soil_k_frozen_vector[h]
-                #)
-
                 println(
                     io,
                     h, ";",
                     i, ";",
                     x_abs[i], ";",
                     depth, ";",
-                    unit.t1[h, i], ";",
+                    temperature_field[h, i], ";",
                     layer_idx
                 )
 
@@ -2114,11 +2090,133 @@ function write_final_temperature_csv(
         end
     end
 
-    println("Final temperature field exported to: ", csv_path)
+    println("Temperature field exported to: ", csv_path)
 
     return csv_path
 end
+
+
+    # Export final temperature field (existing functionality).
+    function write_final_temperature_csv(
+    unit::GeothermalHeatCollector,
+    output_path::String
+    )
+
+    csv_name =
+        "geothermal_collector_final_temperature_$(unit.uac).csv"
+
+    return write_temperature_field_csv(
+        unit,
+        output_path,
+        unit.t1,
+        csv_name
+    )
+end
 # neu ende
+#neu
+function write_requested_temperature_csvs(
+    unit::GeothermalHeatCollector,
+    sim_params::Dict{String,Any},
+    output_path::String
+)
+
+    # ---------------------------------------------------------
+    # Define requested dates and times (12:00 noon).
+    # ---------------------------------------------------------
+
+    target_datetimes = DateTime[
+
+        DateTime(2021, 9, 23, 12, 0),
+        DateTime(2022, 3, 24, 12, 0),
+        DateTime(2022, 9, 6, 12, 0),
+        DateTime(2023, 4, 27, 12, 0),
+        DateTime(2023, 10, 13, 12, 0),
+        DateTime(2024, 4, 2, 12, 0),
+        DateTime(2024, 9, 24, 12, 0),
+        DateTime(2025, 4, 9, 12, 0),
+        DateTime(2025, 9, 12, 12, 0),
+        DateTime(2026, 5, 21, 12, 0)
+
+    ]
+
+    # ---------------------------------------------------------
+    # Simulation parameters.
+    # ---------------------------------------------------------
+
+    start_date_output = sim_params["start_date_output"]
+
+    time_step_seconds = sim_params["time_step_seconds"]
+
+    number_of_output_steps = size(unit.temp_field_output, 1)
+
+    # ---------------------------------------------------------
+    # Export temperature field for each requested date.
+    # ---------------------------------------------------------
+
+    for target_datetime in target_datetimes
+
+        # Calculate elapsed time since start of output.
+        elapsed_seconds =
+            Dates.value(target_datetime - start_date_output) / 1000
+
+        # Calculate corresponding timestep.
+        step_position = elapsed_seconds / time_step_seconds
+
+        nearest_step = round(Int, step_position)
+
+        # Check whether the requested time corresponds
+        # exactly to an existing simulation timestep.
+        if !isapprox(
+            step_position,
+            nearest_step;
+            atol=1e-8,
+            rtol=0.0
+        )
+
+            @warn "Requested timestamp does not coincide with a simulation timestep. CSV not exported." target_datetime
+
+            continue
+        end
+
+        # Julia arrays start with index 1.
+        temperature_index = nearest_step + 1
+
+        # Check whether the requested timestep was simulated.
+        if !(1 <= temperature_index <= number_of_output_steps)
+
+            @warn "Requested timestamp is outside the simulated output period. CSV not exported." target_datetime
+
+            continue
+        end
+
+        # Extract temperature field at requested timestep.
+        temperature_field = @view unit.temp_field_output[
+            temperature_index, :, :
+        ]
+
+        # Create timestamp for filename.
+        timestamp = Dates.format(
+            target_datetime,
+            "yyyy-mm-dd_HHMM"
+        )
+
+        # Define individual CSV filename.
+        csv_name =
+            "geothermal_collector_temperature_$(timestamp)_$(unit.uac).csv"
+
+        # Export temperature field using existing CSV structure.
+        write_temperature_field_csv(
+            unit,
+            output_path,
+            temperature_field,
+            csv_name
+        )
+
+    end
+
+    return true
+end
+#neu ende
 function plot_optional_figures_end(unit::GeothermalHeatCollector,
                                    sim_params::Dict{String,Any}, output_path::String,
                                    io_settings::Dict{String,Any})::Bool
@@ -2206,8 +2304,15 @@ function plot_optional_figures_end(unit::GeothermalHeatCollector,
                      base_plot,
                      sim_params)
     #neu
-    # Export final temperature distribution as CSV
-    write_final_temperature_csv(unit, output_path)
+    # Export temperature fields at requested dates.
+    write_requested_temperature_csvs(
+    unit,
+    sim_params,
+    output_path
+    )
+
+# Export final temperature distribution as CSV.
+write_final_temperature_csv(unit, output_path)
     #neu ende
 
     return true
