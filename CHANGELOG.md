@@ -4,6 +4,11 @@ In general the development follows the [semantic versioning](https://semver.org/
 ## Versions
 Starting with v1.0.0 breaking changes in the project file concerning component models or individual simulation parameters and settings constitute a cause to bump the minor number of the version. The major number is reserved for breaking changes in the overall structure of the project file. New features may increase the minor number if they constitute sufficient new work. It should be considered that users wish to stick to a specific minor number until they find the time to update their inputs. A migration feature might be considered in the feature, but is not implemented as of v1.0.0. Thus fixes should preferably bump the patch number only and care should be taken when updating the minor number.
 
+### Version 1.2.0
+* Rename parameter `lifetime_years` of component-specific economic and emissions parameters to `economic_lifetime_years` and `emissions_lifetime_years` respectively
+  * **Note: This is a breaking change.** If you have used these parameters in a previous project, please update the project file accordingly.
+* Fix several issues with plots generated for GeothermalHeatCollector and SeasonalThermalStorage
+
 ### Version 1.1.2
 
 * Switched axis title in geothermal heat collector to match axis values
