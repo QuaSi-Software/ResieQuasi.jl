@@ -55,9 +55,9 @@
     },
     "GHC_01": {
       "type": "GeothermalHeatCollector",
-      "ambient_temperature_profile_file_path": "./profiles/Kalibrierung/Temp1975-2025_resi.csv",
-      "global_solar_radiation_profile_file_path": "./profiles/Kalibrierung/Rad_glob_1975-2025_resi.csv",
-      "infrared_sky_radiation_profile_file_path": "./profiles/Kalibrierung/Rad_lang_1975-2025_resi.csv",
+      "ambient_temperature_profile_file_path": "./profiles/Kalibrierung/Temp1975-2026_resi.csv",
+      "global_solar_radiation_profile_file_path": "./profiles/Kalibrierung/Rad_glob_1975-2026_resi.csv",
+      "infrared_sky_radiation_profile_file_path": "./profiles/Kalibrierung/Rad_lang_1975-2026_resi.csv",
       "considered_soil_depth": 50,
       "max_output_power": 75,
       "model_type": "detailed",
@@ -207,7 +207,7 @@
     "write_summary_csv": true
   },
   "simulation_parameters": {
-    "end": "31.12.2025 23:00",
+    "end": "31.05.2026 23:00",
     "force_profiles_to_repeat": true,
     "start": "01.01.1975 00:00",
     "start_date_format": "dd.mm.yyyy HH:MM",
