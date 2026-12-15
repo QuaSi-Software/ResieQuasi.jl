@@ -432,6 +432,32 @@ const GEOTHERMAL_HEAT_COLLECTOR_COMPONENT_PARAMETERS = Dict(
     json_type="array",
     unit="W/(m*K)"
     ),
+    # Constant volumetric heat generation in one soil layer.
+    "soil_heat_generation_rate" => (
+    default=0.0,
+    description="Constant volumetric heat generation rate in the selected soil layer.",
+    display_name="Microbial heat generation",
+    required=false,
+    validations=[
+        ("self", "value_gte_num", 0.0)
+    ],
+    type=Float64,
+    json_type="number",
+    unit="W/m^3"
+    ),
+
+    "soil_heat_source_layer" => (
+    default=1,
+    description="Soil layer with constant heat generation.",
+    display_name="Heat generation layer",
+    required=false,
+    validations=[
+        ("self", "value_gte_num", 1.0)
+    ],
+    type=Int,
+    json_type="integer",
+    unit="-"
+    ),
     # neu ende
     "soil_specific_enthalpy_of_fusion" => (
         default=90000,
@@ -796,6 +822,9 @@ mutable struct GeothermalHeatCollector <: Component
     soil_layers_cp_frozen::Vector{Float64}
     soil_layers_k::Vector{Float64}
     soil_layers_k_frozen::Vector{Float64}
+    # Microbial heat generation
+    soil_heat_generation_rate::Float64
+    soil_heat_source_layer::Int
 
     # Material properties assigned to the vertical control volumes
     soil_cp_vector::Vector{Float64}
@@ -1004,6 +1033,9 @@ function init_from_params(x::Type{GeothermalHeatCollector}, uac::String, params:
             Float64.(params["soil_layers_cp_frozen"]),
             Float64.(params["soil_layers_k"]),
             Float64.(params["soil_layers_k_frozen"]),
+            # Microbial heat generation
+            params["soil_heat_generation_rate"],
+            params["soil_heat_source_layer"],
 
             # New material vectors, filled during initialise!
             Float64[], # soil_cp_vector
@@ -1140,6 +1172,21 @@ function initialise!(unit::GeothermalHeatCollector, sim_params::Dict{String,Any}
         unit.soil_layers_depths,
         unit.considered_soil_depth
     )
+    #neu
+    # Check whether the selected heat generation layer exists.
+    if unit.soil_heat_generation_rate > 0.0
+
+        n_soil_layers = length(unit.soil_layers_depths) - 1
+
+        if !(1 <= unit.soil_heat_source_layer <= n_soil_layers)
+
+            throw(ArgumentError(
+                "soil_heat_source_layer must be between 1 and $(n_soil_layers)."
+            ))
+
+        end
+    end
+    #neu ende
 
     # Align vertical control-volume faces with soil layer interfaces
     unit.dy, y_pipe_node_num = split_mesh_at_depths(
@@ -1717,6 +1764,41 @@ function calculate_new_temperature_field!(unit::GeothermalHeatCollector, q_in_ou
     q_in_out_surrounding = specific_heat_flux_pipe * unit.pipe_length                                      # [W per pipe]
     hpipe = unit.fluid_node_y_idx
 
+    #neu
+    # Determine soil layer for each vertical control volume.
+
+    source_layer_by_row = zeros(Int, ny)
+
+    if unit.soil_heat_generation_rate > 0.0
+
+        n_soil_layers = length(unit.soil_layers_depths) - 1
+
+        # Calculate depth of each control-volume centre.
+        y_centers = Vector{Float64}(undef, ny)
+
+        y_centers[1] = unit.dy[1] / 2
+
+        for h in 2:ny
+            y_centers[h] = y_centers[h - 1] +
+                        unit.dy_mesh[h - 1]
+        end
+
+        # Assign every vertical row to a soil layer.
+        for h in 1:ny
+
+            source_layer_by_row[h] = clamp(
+                searchsortedlast(
+                    unit.soil_layers_depths,
+                    y_centers[h]
+                ),
+                1,
+                n_soil_layers
+            )
+
+        end
+    end
+    #neu ende
+
     # initial state
     T_old = copy(unit.t1)
 
@@ -1751,6 +1833,24 @@ function calculate_new_temperature_field!(unit::GeothermalHeatCollector, q_in_ou
                 C = c_eff * unit.soil_weight[h, i]  # [J/K] for the control volume
                 aP = C / sim_params["time_step_seconds"]
                 rhs = aP * T_old[h, i]
+
+                #neu
+                # Microbial heat generation in the selected soil layer.
+
+                if unit.soil_heat_generation_rate > 0.0 &&
+
+                    !(h == hpipe && i == 1) &&
+
+                    source_layer_by_row[h] == unit.soil_heat_source_layer
+
+                        # Volume of the current control volume.
+                        cell_volume = unit.dz * unit.dx[i] * unit.dy[h]
+
+                        # Internal heat generation [W].
+                        rhs += unit.soil_heat_generation_rate * cell_volume
+
+                end
+                #neu ende
 
                 # Conduction (finite-volume), k at current Picard iterate
                 # East
