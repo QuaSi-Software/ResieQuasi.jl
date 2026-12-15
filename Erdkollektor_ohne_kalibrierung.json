@@ -210,8 +210,7 @@
     "end": "31.05.2026 23:00",
     "force_profiles_to_repeat": true,
     "start": "01.01.1975 00:00",
-    "start_date_format": "dd.mm.yyyy HH:MM",
-    "weather_file_path": "./profiles/weather/TRY2015_Stuttgart.epw"
+    "start_date_format": "dd.mm.yyyy HH:MM"
   },
   "economic_parameters": {
     "calculate_economy": false

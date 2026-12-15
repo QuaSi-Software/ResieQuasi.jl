@@ -2156,8 +2156,12 @@ function write_requested_temperature_csvs(
     for target_datetime in target_datetimes
 
         # Calculate elapsed time since start of output.
-        elapsed_seconds =
-            Dates.value(target_datetime - start_date_output) / 1000
+        elapsed_milliseconds =
+                sub_ignoring_leap_days(target_datetime, start_date_output)
+
+        # Millisekunden in numerische Sekunden umwandeln
+        elapsed_seconds = Dates.value(elapsed_milliseconds) / 1000.0
+
 
         # Calculate corresponding timestep.
         step_position = elapsed_seconds / time_step_seconds
