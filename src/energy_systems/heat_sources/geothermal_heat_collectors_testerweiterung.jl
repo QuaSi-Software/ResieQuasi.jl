@@ -458,6 +458,16 @@ const GEOTHERMAL_HEAT_COLLECTOR_COMPONENT_PARAMETERS = Dict(
     json_type="integer",
     unit="-"
     ),
+
+    "temperature_measurements_file_path" => (
+    default=nothing,
+    description="Path to soil temperature measurement CSV file.",
+    display_name="Temperature measurements",
+    required=false,
+    type=String,
+    json_type="string",
+    unit="-"
+    ),
     # neu ende
     "soil_specific_enthalpy_of_fusion" => (
         default=90000,
@@ -908,6 +918,21 @@ mutable struct GeothermalHeatCollector <: Component
 
     # holds temperature field of nodes for output plot
     temp_field_output::Array{Float64}
+    #neu
+    # Reference temperature measurements
+    temperature_measurements_file_path::Union{Nothing,String}
+
+    # Entries: (datetime, depth, measured_temperature)
+    temperature_measurements::Vector{
+        Tuple{DateTime, Float64, Float64}
+    }
+
+    # Accumulated sum of squared temperature errors
+    temperature_sse::Float64
+
+    # Prevent evaluating the same measurement time twice
+    temperature_sse_processed_dates::Vector{DateTime}
+    #neu ende
     # precalculated parameter for freezing function
     sigma_lat::Float64
     # precalculated parameter for freezing function
@@ -1090,6 +1115,13 @@ function init_from_params(x::Type{GeothermalHeatCollector}, uac::String, params:
             params["start_temperature_fluid_and_pipe"],
             params["undisturbed_ground_temperature"],
             Array{Float64}(undef, 0, 0, 0), # temp_field_output
+            #neu
+            # Reference temperature measurements
+            params["temperature_measurements_file_path"],
+            Tuple{DateTime, Float64, Float64}[],
+            0.0,       # temperature_sse
+            DateTime[], # processed measurement dates
+            #neu ende
             0.0,                            # sigma_lat
             0.0,                            # t_lat
             0.0,                            # delta_t_lat
@@ -1270,8 +1302,8 @@ function initialise!(unit::GeothermalHeatCollector, sim_params::Dict{String,Any}
                                      unit.dy[unit.fluid_node_y_idx + 1]) -
                                     (0.5 * pi * unit.pipe_radius_outer^2)) * unit.dz                        # 1/2 cross section of pipe
 
-# Allocate material properties per vertical control volume
-#neu
+    # Allocate material properties per vertical control volume
+    #neu
     unit.soil_density_vector = zeros(Float64, n_nodes_y)
     unit.soil_cp_vector = zeros(Float64, n_nodes_y)
     unit.soil_cp_frozen_vector = zeros(Float64, n_nodes_y)
@@ -1313,9 +1345,32 @@ function initialise!(unit::GeothermalHeatCollector, sim_params::Dict{String,Any}
         1,
         n_nodes_x
     )
-#neu ende
+    #neu ende
     # vector to hold the results of the temperatures for each node in each simulation time step
     unit.temp_field_output = zeros(Float64, sim_params["number_of_time_steps_output"], n_nodes_y, n_nodes_x)
+    #neu
+    # Reset SSE for every simulation run.
+    unit.temperature_sse = 0.0
+
+    empty!(unit.temperature_sse_processed_dates)
+
+    # Load reference measurements if a file was specified.
+    if unit.temperature_measurements_file_path !== nothing
+
+        unit.temperature_measurements =
+            read_temperature_measurements(
+                unit.temperature_measurements_file_path
+            )
+
+        validate_temperature_measurement_times!(unit, sim_params)
+
+    else
+
+        empty!(unit.temperature_measurements)
+
+    end
+    #neu ende
+
 end
 
 #neu
@@ -1636,6 +1691,289 @@ function control(unit::GeothermalHeatCollector,
                         unit.current_input_temperature, nothing)
     end
 end
+#neu
+function read_temperature_measurements(path::String)
+
+    isfile(path) || throw(ArgumentError(
+        "Temperature measurement file not found: $path"
+    ))
+
+    lines = readlines(path)
+
+    isempty(lines) && throw(ArgumentError(
+        "Temperature measurement file is empty."
+    ))
+
+    header = lowercase.(strip.(split(lines[1], ';')))
+
+    header == ["datetime", "depth_m", "temperature_c"] ||
+        throw(ArgumentError(
+            "Invalid temperature measurement CSV header."
+        ))
+
+    measurements =
+        Tuple{DateTime, Float64, Float64}[]
+
+    reference_dates = requested_temperature_datetimes()
+
+    for (line_offset, line) in enumerate(lines[2:end])
+
+        # Actual line number in the CSV file.
+        line_number = line_offset + 1
+
+        isempty(strip(line)) && continue
+
+        fields = split(line, ';')
+
+        length(fields) == 3 || throw(ArgumentError(
+            "Invalid measurement at line $line_number."
+        ))
+
+        timestamp = DateTime(
+            strip(fields[1]),
+            dateformat"dd.mm.yyyy HH:MM"
+        )
+
+        depth = parse(Float64, strip(fields[2]))
+
+        temperature = parse(Float64, strip(fields[3]))
+
+        depth >= 0.0 || throw(ArgumentError(
+            "Measurement depth must not be negative."
+        ))
+
+        timestamp in reference_dates || throw(ArgumentError(
+            "Unexpected measurement timestamp: $timestamp"
+        ))
+
+        push!(
+            measurements,
+            (timestamp, depth, temperature)
+        )
+
+    end
+
+    # Check that all ten reference dates contain measurements.
+    for target_date in reference_dates
+
+        any(m -> m[1] == target_date, measurements) ||
+            throw(ArgumentError(
+                "No measurements available for $target_date."
+            ))
+
+    end
+
+    return measurements
+end
+#neu ende
+#neu
+function requested_temperature_datetimes()
+
+    return DateTime[
+
+        DateTime(2021, 9, 23, 12, 0),
+        DateTime(2022, 3, 24, 12, 0),
+        DateTime(2022, 9, 6, 12, 0),
+        DateTime(2023, 4, 27, 12, 0),
+        DateTime(2023, 10, 13, 12, 0),
+        DateTime(2024, 4, 2, 12, 0),
+        DateTime(2024, 9, 24, 12, 0),
+        DateTime(2025, 4, 9, 12, 0),
+        DateTime(2025, 9, 12, 12, 0),
+        DateTime(2026, 5, 21, 12, 0)
+
+    ]
+
+end
+#neu ende
+#neu
+function temperature_at_depth_x0(
+    unit::GeothermalHeatCollector,
+    temperature_field::AbstractMatrix,
+    depth::Float64
+)
+
+    # Calculate vertical node positions.
+    y_positions = vcat(
+        unit.dy[1] / 2,
+        unit.dy[1] / 2 .+ cumsum(unit.dy_mesh)
+    )
+
+    # Check dimensions.
+    length(y_positions) == size(temperature_field, 1) ||
+        throw(ArgumentError(
+            "Temperature field dimensions do not match y mesh."
+        ))
+
+    # Check whether requested depth is inside the mesh.
+    if depth < y_positions[1] ||
+       depth > y_positions[end]
+
+        throw(ArgumentError(
+            "Requested measurement depth $depth m is outside the mesh."
+        ))
+
+    end
+
+    # Find upper interpolation node.
+    upper = searchsortedfirst(y_positions, depth)
+
+    # Exact first node.
+    if upper == 1
+        return temperature_field[1, 1]
+    end
+
+    # Exact node match.
+    if isapprox(
+        depth,
+        y_positions[upper];
+        atol=1e-10,
+        rtol=0.0
+    )
+        return temperature_field[upper, 1]
+    end
+
+    # Lower interpolation node.
+    lower = upper - 1
+
+    # Linear interpolation factor.
+    weight = (
+        depth - y_positions[lower]
+    ) / (
+        y_positions[upper] - y_positions[lower]
+    )
+
+    # Interpolate temperature at x = 0.
+    return (
+        (1.0 - weight) * temperature_field[lower, 1] +
+        weight * temperature_field[upper, 1]
+    )
+
+end
+#neu ende
+#neu
+function validate_temperature_measurement_times!(
+    unit::GeothermalHeatCollector,
+    sim_params::Dict{String,Any}
+)
+
+    start_date = sim_params["start_date_output"]
+
+    dt = sim_params["time_step_seconds"]
+
+    n_output = size(unit.temp_field_output, 1)
+
+    for target_datetime in requested_temperature_datetimes()
+
+        elapsed = sub_ignoring_leap_days(
+            target_datetime,
+            start_date
+        )
+
+        elapsed_seconds = Dates.value(elapsed) / 1000.0
+
+        step_position = elapsed_seconds / dt
+
+        nearest_step = round(Int, step_position)
+
+        # Measurement time must coincide with a simulation step.
+        isapprox(
+            step_position,
+            nearest_step;
+            atol=1e-8,
+            rtol=0.0
+        ) || throw(ArgumentError(
+            "Measurement time $target_datetime does not coincide " *
+            "with a simulation timestep."
+        ))
+
+        temperature_index = nearest_step + 1
+
+        # Check simulation output range.
+        1 <= temperature_index <= n_output ||
+            throw(ArgumentError(
+                "Measurement time $target_datetime is outside " *
+                "the simulation output period."
+            ))
+
+    end
+
+end
+
+function accumulate_temperature_sse!(
+    unit::GeothermalHeatCollector,
+    temperature_field::AbstractMatrix,
+    output_index::Int,
+    sim_params::Dict{String,Any}
+)
+
+    # Nothing to calculate if no reference measurements exist.
+    isempty(unit.temperature_measurements) && return
+
+    start_date = sim_params["start_date_output"]
+
+    dt = sim_params["time_step_seconds"]
+
+    # Check all ten reference timestamps.
+    for target_datetime in requested_temperature_datetimes()
+
+        # Calculate corresponding simulation index.
+        elapsed = sub_ignoring_leap_days(
+            target_datetime,
+            start_date
+        )
+
+        elapsed_seconds = Dates.value(elapsed) / 1000.0
+
+        target_step = round(Int, elapsed_seconds / dt)
+
+        target_index = target_step + 1
+
+        # Only calculate SSE at the requested time.
+        if target_index != output_index
+            continue
+        end
+
+        # Prevent duplicate calculation.
+        if target_datetime in unit.temperature_sse_processed_dates
+            continue
+        end
+
+        # Compare all measurements at this timestamp.
+        for (
+            measurement_datetime,
+            depth,
+            measured_temperature
+        ) in unit.temperature_measurements
+
+            if measurement_datetime == target_datetime
+
+                # Simulated temperature at x = 0 and requested depth.
+                simulated_temperature = temperature_at_depth_x0(
+                    unit,
+                    temperature_field,
+                    depth
+                )
+
+                # Add squared deviation.
+                unit.temperature_sse += abs2(
+                    simulated_temperature - measured_temperature
+                )
+
+            end
+
+        end
+
+        # Mark timestamp as processed.
+        push!(
+            unit.temperature_sse_processed_dates,
+            target_datetime
+        )
+
+    end
+
+end
+#neu ende
 
 function calculate_new_temperature_field!(unit::GeothermalHeatCollector, q_in_out::Float64, sim_params)
     # Calculate temperature field using implicit Euler
@@ -1735,10 +2073,36 @@ function calculate_new_temperature_field!(unit::GeothermalHeatCollector, q_in_ou
     end
     #neun ende
 
-    # write output
+    #neu
+    # Write temperature field and calculate SSE.
     if sim_params["current_date"] >= sim_params["start_date_output"]
-        unit.temp_field_output[Int(sim_params["time_since_output"] / sim_params["time_step_seconds"]) + 1, :, :] = copy(unit.t1)
+
+        output_index = round(Int,
+            sim_params["time_since_output"] /
+            sim_params["time_step_seconds"]
+        ) + 1
+
+        if !(1 <= output_index <= size(unit.temp_field_output, 1))
+            throw(ArgumentError(
+                "Temperature output index outside allocated array."
+            ))
+        end
+
+        # Save the current temperature distribution.
+        unit.temp_field_output[
+            output_index, :, :
+        ] = copy(unit.t1)
+
+        # Accumulate squared errors at requested timestamps.
+        accumulate_temperature_sse!(
+            unit,
+            unit.t1,
+            output_index,
+            sim_params
+        )
+
     end
+    #neu ende
 
     # geometry
     nx = length(unit.dx)
@@ -2138,7 +2502,10 @@ function write_temperature_field_csv(
     # Calculate spatial coordinates.
     # Use the same coordinates as in the temperature plot.
     x_abs = [0.0; cumsum(unit.dx_mesh)]
-    y_abs = [unit.dy[1] / 2; cumsum(unit.dy_mesh)]
+    y_abs = vcat(
+    unit.dy[1] / 2,
+    unit.dy[1] / 2 .+ cumsum(unit.dy_mesh)
+    ) #verbessert
 
     # Check dimensions of temperature field.
     if size(temperature_field) != (length(y_abs), length(x_abs))
@@ -2224,20 +2591,7 @@ function write_requested_temperature_csvs(
     # Define requested dates and times (12:00 noon).
     # ---------------------------------------------------------
 
-    target_datetimes = DateTime[
-
-        DateTime(2021, 9, 23, 12, 0),
-        DateTime(2022, 3, 24, 12, 0),
-        DateTime(2022, 9, 6, 12, 0),
-        DateTime(2023, 4, 27, 12, 0),
-        DateTime(2023, 10, 13, 12, 0),
-        DateTime(2024, 4, 2, 12, 0),
-        DateTime(2024, 9, 24, 12, 0),
-        DateTime(2025, 4, 9, 12, 0),
-        DateTime(2025, 9, 12, 12, 0),
-        DateTime(2026, 5, 21, 12, 0)
-
-    ]
+   target_datetimes = requested_temperature_datetimes()
 
     # ---------------------------------------------------------
     # Simulation parameters.
@@ -2287,9 +2641,9 @@ function write_requested_temperature_csvs(
 
         # Check whether the requested timestep was simulated.
         if !(1 <= temperature_index <= number_of_output_steps)
-
+        
             @warn "Requested timestamp is outside the simulated output period. CSV not exported." target_datetime
-
+        
             continue
         end
 
@@ -2627,6 +2981,12 @@ function output_values(unit::GeothermalHeatCollector)::Vector{String}
              "global_radiation_power"])
     # push!(output_vals, "TEMPERATURE_xNodeNum_yNodeNum")
 
+    #neu
+    # Output of accumulated temperature SSE.
+    if unit.temperature_measurements_file_path !== nothing
+        push!(output_vals, "temperature_sse_sum")
+    end
+     #neu ende
     return output_vals
 end
 
@@ -2646,6 +3006,11 @@ function output_value(unit::GeothermalHeatCollector, key::OutputKey)::Float64
         else
             return unit.t2[x_idx, y_idx]
         end
+        #neu
+    elseif key.value_key == "temperature_sse_sum"
+
+        return unit.temperature_sse
+        #neu ende
     elseif key.value_key == "fluid_temperature"
         return unit.fluid_temperature
     elseif key.value_key == "fluid_reynolds_number"
