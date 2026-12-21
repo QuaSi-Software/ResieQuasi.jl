@@ -257,7 +257,7 @@ end
 Sort the given components into buckets by their system function.
 """
 function categorize_by_function(components)
-    sorted_components = sort(collect(each(components)), by=x->x.uac)
+    sorted_components = sort(collect(each(components)); by=x->x.uac)
 
     return [[unit for unit in sorted_components
              if unit.sys_function == EnergySystems.sf_fixed_source],
@@ -936,6 +936,25 @@ function add_transformer_steps(simulation_order,
             # no middle busses found
             # write steps according default or predefined order if given
             if reverse === nothing
+                if isempty(parallel_branches)
+                    # The initial component list is sorted by UAC, not by energy flow.
+                    # Order direct transformer dependencies before choosing the traversal direction.
+                    indices = findall(c -> c.sys_function === EnergySystems.sf_transformer, current_components)
+                    remaining = current_components[indices]
+                    ordered = similar(remaining, 0)
+                    while !isempty(remaining)
+                        idx = findfirst(c -> all(i -> i === nothing || i.is_secondary_interface ||
+                                                      !(i.source in remaining),
+                                                 values(c.input_interfaces)), remaining)
+                        idx === nothing && break
+                        push!(ordered, popat!(remaining, idx))
+                    end
+                    # Keep the existing order if direct dependencies contain a cycle.
+                    if isempty(remaining)
+                        current_components = copy(current_components)
+                        current_components[indices] = ordered
+                    end
+                end
                 reverse = step_category == "process"
             end
             branch_finished = false

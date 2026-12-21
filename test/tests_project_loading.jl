@@ -17,5 +17,6 @@ using ResieQuasi.EnergySystems
     include("order_of_operations/reorderings.jl")
     include("order_of_operations/storage_loading_switch.jl")
     include("order_of_operations/transformer_chains_ooo.jl")
+    include("order_of_operations/serial_transformer_chain.jl")
     include("order_of_operations/transformer_chains_utils.jl")
 end
