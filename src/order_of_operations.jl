@@ -938,18 +938,28 @@ function add_transformer_steps(simulation_order,
             if reverse === nothing
                 if isempty(parallel_branches)
                     # The initial component list is sorted by UAC, not by energy flow.
-                    # Order direct transformer dependencies before choosing the traversal direction.
+                    # Order direct and one-to-one bus transformer dependencies before choosing the traversal direction.
                     indices = findall(c -> c.sys_function === EnergySystems.sf_transformer, current_components)
                     remaining = current_components[indices]
                     ordered = similar(remaining, 0)
+                    function pending_transformer_input(i)
+                        (i === nothing || i.is_secondary_interface) && return false
+                        source = i.source
+                        if source.sys_function === EnergySystems.sf_bus && source.proxy === nothing &&
+                           length(source.input_interfaces) == 1 && length(source.output_interfaces) == 1
+                            upstream = only(source.input_interfaces)
+                            return !upstream.is_secondary_interface && upstream.source in remaining &&
+                                   connection_allowed(source, upstream.source.uac, i.target.uac)
+                        end
+                        return source in remaining
+                    end
                     while !isempty(remaining)
-                        idx = findfirst(c -> all(i -> i === nothing || i.is_secondary_interface ||
-                                                      !(i.source in remaining),
+                        idx = findfirst(c -> all(i -> !pending_transformer_input(i),
                                                  values(c.input_interfaces)), remaining)
                         idx === nothing && break
                         push!(ordered, popat!(remaining, idx))
                     end
-                    # Keep the existing order if direct dependencies contain a cycle.
+                    # Keep the existing order if dependencies contain a cycle.
                     if isempty(remaining)
                         current_components = copy(current_components)
                         current_components[indices] = ordered
