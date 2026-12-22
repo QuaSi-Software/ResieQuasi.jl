@@ -206,11 +206,9 @@ function process(unit::GridSink, sim_params::Dict{String,Any})
     inface = unit.input_interfaces[unit.medium]
     exchanges = balance_on(inface, inface.source)
 
-    # if we get multiple exchanges from balance_on, a bus is involved, which means the
-    # temperature check has already been performed. we only need to check the case for
-    # a single input which can happen for direct 1-to-1 connections or if the bus has
-    # filtered inputs down to a single entry, which works the same as the 1-to-1 case
-    if length(exchanges) > 1
+    # if a bus is involved, the temperature check has already been performed. we only need 
+    # to check the case for a single input which can happen for direct 1-to-1 connections
+    if inface.source.sys_function === EnergySystems.sf_bus
         energy_supply = balance(exchanges) + energy_potential(exchanges)
     else
         e = first(exchanges)
