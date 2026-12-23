@@ -90,22 +90,20 @@ function calculate_order_of_operations(components::Grouping)::OrderOfOperations
     components_by_function = categorize_by_function(components)
     simulation_order = base_order(components_by_function)
     simulation_order = remove_double_transformer_process_steps(simulation_order, components)
-    # TODO: detect and remove unnecessary potentials in future versions?
 
     # Change order or control steps to make sure that:
     #   - geothermal probe and solar thermal collector comes at last
     #   - seasonal thermal storage comes even later
     reorder_control_steps(simulation_order, components)
 
-    # Note that the input order at a bus has a higher priority compared to the output order! 
-    # If there are contradictions, the input order applies. Currently, there is no warning 
-    # message if this leads to misalignment with the output order.
-    # Reorderings for input and output priorities only applies for process and not for potential steps!
-    reorder_transformer_for_output_priorities(simulation_order, components, components_by_function)
-    reorder_for_input_priorities(simulation_order, components, components_by_function)
-    reorder_distribution_of_busses(simulation_order, components, components_by_function)
+    # Reorder process and storage loading steps:
+    # Schedule all competing inputs, outputs and physical dependencies together.
     reorder_storage_loading(simulation_order, components, components_by_function)
-    reorder_src_snk_connected_to_transformer(simulation_order, components, components_by_function)
+    reorder_process_steps(simulation_order, components_by_function; include_inputs=true, include_outputs=true)
+
+    # Reorder distribution steps of busses to allow a correct information propagation 
+    # together with proxy busses
+    reorder_distribution_of_busses(simulation_order, components, components_by_function)
 
     fn_first = function (entry)
         return entry[1]
@@ -706,7 +704,7 @@ function add_transformer_steps(simulation_order,
         if isempty(middle_transformer_branches)
             # This can happen with multiple interconnected middle transformer. Then only process/potential the MT 
             if step_category == "process"
-                if requires_potential_ahead_of_process(first_middle_transformer, simulation_order)
+                if requires_potential_ahead_of_process(simulation_order, first_middle_transformer)
                     push!(simulation_order, [initial_nr, (first_middle_transformer.uac, EnergySystems.s_potential)])
                     initial_nr -= 1
                 end
@@ -2717,43 +2715,682 @@ function place_one_lower!(steps, own, target; force=false)
 end
 
 """
-    reorder_for_input_priorities(simulation_order, components, components_by_function)
+    has_firm_offer(source, bus)
 
-Reorder components connected to a bus so they match the input priority defined on that bus.
-This does not apply, if there is a grid output from the bus and the connection is allowed from 
-the inputs. This does not take into account any attributes like temperatures that deny the 
-energy flow. Up to now, grids do not have any attributes, so that doesn't matter.
-But, the energy flow matrix of the bus is taken into account.
+Check if an energy source has an offer that can already be used by the bus for
+energy distribution after the control step, without first executing the process step
+of the source. This refers to the available energy, not the actual amount requested
+by the consumers.
+
+The default is false. For component types with a known offer, the respective methods
+below define for which output medium this is applicable. This allows additional
+component types to be considered without changing the algorithm for the order of operations.
 
 # Arguments
--`simulation_order`: A global parameter holding the simulation order
--`components`: All components of the current energy system
--`components_by_function`: The mapping of component functions
+- `source`: The component connected to an input of the bus
+- `bus`: The bus for which the offer is checked
+# Returns
+- `Bool`: True if the offer is sufficiently determined in the control step
+"""
+function has_firm_offer(source, bus)
+    return false
+end
+
+function has_firm_offer(source::Union{EnergySystems.FlexibleSupply,EnergySystems.GenericHeatSource,
+                                      EnergySystems.Storage,EnergySystems.BufferTank}, bus)
+    return true
+end
+
+function has_firm_offer(source::Union{EnergySystems.GeothermalHeatCollector,
+                                      EnergySystems.SeasonalThermalStorage}, bus)
+    # only consider heat extraction, regeneration/charging is handled in the load step
+    return bus.medium == source.m_heat_out
+end
+
+function has_firm_offer(source::EnergySystems.Battery, bus)
+    # usable heat losses of the previous time step are known in control, even though
+    # the energy is booked later, after discharging and charging
+    if source.heat_lt_is_usable && bus.medium == source.m_heat_lt_out
+        return true
+    end
+    return bus.medium == source.m_el_out && source.model_type == "simplified"
+end
+
+# grids with temperature restrictions cannot be treated as unrestricted sources or sinks
+function unrestricted_grid(grid)
+    return grid.constant_temperature === nothing && grid.temperature_profile === nothing
+end
+
+function has_firm_offer(source::EnergySystems.GridSupply, bus)
+    return unrestricted_grid(source)
+end
 
 """
-function reorder_for_input_priorities(simulation_order, components, components_by_function)
-    # for every bus except for those with proxies...
-    for bus in values(components_by_function[3])
-        if bus.proxy !== nothing
+    usable_bus_cell(input, output)
+
+Check if energy may be transferred between the given input and output of a bus.
+The entries of the energy flow matrix are already taken into account in
+`input_output_rows_iteration`. This function additionally considers the static
+exclusions used during energy distribution (see `energy_flow_is_denied`).
+
+Restrictions that may change during simulation, e.g. due to temperatures or the
+available energy, are not considered permanent exclusions.
+
+# Arguments
+- `input`: An input row of the bus balance table
+- `output`: An output column of the bus balance table
+# Returns
+- `Bool`: True if the connection is not statically excluded
+"""
+function usable_bus_cell(input, output)
+    source, target = input.source, output.target
+    if source.uac == target.uac
+        return false
+    elseif source.sys_function === EnergySystems.sf_storage && !output.do_storage_transfer
+        return false
+    elseif target.sys_function === EnergySystems.sf_storage && !input.do_storage_transfer
+        return false
+    end
+    return !(source isa EnergySystems.GridSupply && target isa EnergySystems.GridSink)
+end
+
+"""
+    bus_allocation_dependencies(bus)
+
+Determine which bus inputs and outputs depend on each other during energy
+distribution. The cells of the energy flow matrix are evaluated in the same order
+as in `inner_distribute!`, including a custom cell order or the matrix of a proxy bus.
+
+Each allocation reduces both the remaining offer of the input and the remaining
+demand of the output. Dependencies are therefore propagated through both rows and
+columns, not only between components that are connected to the same consumer or
+producer. For example, with the cell order G -> L, F -> L, F -> C, B -> C, the
+remaining demand at C before B supplies energy may depend on G's delivery to L
+through the remaining offer of F, although G cannot supply C directly.
+
+# Arguments
+- `bus`: The bus or proxy bus to be evaluated
+# Returns
+- A named tuple of sets storing indexes of the bus inputs or outputs:
+  - `suppliers`: Inputs influencing the remaining demand at each input's allocations,
+    including the input itself
+  - `consumers`: Outputs influencing the remaining offer at each output's allocations,
+    including the output itself
+  - `via_input`: Outputs influenced by allocations from each input, directly or indirectly
+  - `can_export`: Inputs that may deliver energy to an unrestricted grid sink
+  - `can_import`: Outputs that may receive energy from an unrestricted grid supply
+"""
+function bus_allocation_dependencies(bus)
+    inputs, outputs = bus.input_interfaces, bus.output_interfaces
+    # use sets of row/column indexes so that each dependency is stored only once
+    suppliers = [BitSet([i]) for i in eachindex(inputs)]
+    via_output = [BitSet() for _ in outputs]
+    consumers = [BitSet([j]) for j in eachindex(outputs)]
+    via_input = [BitSet() for _ in inputs]
+    can_export, can_import = BitSet(), BitSet()
+
+    for (input, output) in bus.input_output_rows_iteration
+        if !usable_bus_cell(input, output)
             continue
         end
-        # ...for each component in the bus' input priority...
-        for own_idx in 1:length(bus.connectivity.input_order)
-            # ...make sure every component following after...
-            for other_idx in (own_idx + 1):length(bus.connectivity.input_order)
-                #(...if there is a connected grid with an allowed connection to both components...)
-                #(...then the order doesn't matter as the components can deliver their energy anyway)
-                if has_grid_sink(bus, bus.connectivity.input_order[own_idx]) &&
-                   has_grid_sink(bus, bus.connectivity.input_order[other_idx])
-                    continue
-                end
-                # ...is of a lower priority in process
-                place_one_lower!(simulation_order,
-                                 (bus.connectivity.input_order[own_idx], EnergySystems.s_process),
-                                 (bus.connectivity.input_order[other_idx], EnergySystems.s_process))
+        input_idx, output_idx = input.priority, output.priority
+
+        # propagate dependencies of the remaining offers and demands in allocation order
+        union!(suppliers[input_idx], via_output[output_idx])
+        union!(via_output[output_idx], suppliers[input_idx])
+        union!(consumers[output_idx], via_input[input_idx])
+        union!(via_input[input_idx], consumers[output_idx])
+
+        # components connected to an unrestricted grid need not compete for
+        # a limited total demand (export) or offer (import)
+        if output.target isa EnergySystems.GridSink && unrestricted_grid(output.target)
+            push!(can_export, input_idx)
+        end
+        if input.source isa EnergySystems.GridSupply && unrestricted_grid(input.source)
+            push!(can_import, output_idx)
+        end
+    end
+    return (; suppliers, consumers, via_input, can_export, can_import)
+end
+
+# weights of the execution requirements, used only to resolve cycles in the dependency
+# graph. These are not the energy distribution priorities defined by the user.
+const _OOO_OUTPUT_PRIORITY = 1
+const _OOO_INPUT_PRIORITY = 2
+const _OOO_DEMAND = 3
+const _OOO_EXISTING_FLOW = 4
+
+"""
+    flow_precedence!(before!, process, load_step, successors, source, target; connection)
+
+Add execution requirements for a possible energy flow from source to target, either
+via a direct connection or a permitted connection through a bus.
+
+For connected transformers, preserve an existing demand-first order if it was
+established by the base order. A supply-first order may be intentional in a branching
+system and is not reversed here. For a storage, the process step (discharging) and
+the load step (charging) are treated as separate operations.
+
+# Arguments
+- `before!`: Function for adding a weighted execution requirement and its reason
+- `process`: Function returning the index of a component's process step (0 if absent)
+- `load_step`: Function returning the index of a component's load step (0 if absent)
+- `successors`: Mapping from transformer process indexes to downstream transformer process indexes
+- `source`: The component providing energy
+- `target`: The component receiving energy
+- `connection`: Description of the connection for the warning message
+"""
+function flow_precedence!(before!, process, load_step, successors, source, target;
+                          connection="direct connection")
+    source_function, target_function = source.sys_function, target.sys_function
+    source_idx, target_idx = process(source), process(target)
+
+    if target_function === EnergySystems.sf_transformer
+        if source_function === EnergySystems.sf_transformer &&
+           source_idx != 0 && target_idx != 0 && source_idx != target_idx
+            # store the actual direction of energy flow for additional potential steps
+            push!(get!(BitSet, successors, source_idx), target_idx)
+
+            if target_idx < source_idx
+                before!(target_idx, source_idx, _OOO_EXISTING_FLOW,
+                        "Preserve the existing order with the downstream transformer first ($connection).")
+            end
+        elseif source_function in (EnergySystems.sf_flexible_source, EnergySystems.sf_storage)
+            before!(target_idx, source_idx, _OOO_DEMAND,
+                    "Determine the transformer's energy demand before the source delivers energy ($connection).")
+        end
+    elseif target_function === EnergySystems.sf_storage &&
+           source_function in (EnergySystems.sf_transformer, EnergySystems.sf_storage)
+        before!(source_idx, load_step(target), _OOO_EXISTING_FLOW,
+                "Determine the energy supplied before charging the storage ($connection).")
+    elseif target_function === EnergySystems.sf_flexible_sink &&
+           source_function === EnergySystems.sf_transformer
+        before!(source_idx, target_idx, _OOO_DEMAND,
+                "Determine the transformer's energy production before the flexible sink takes energy ($connection).")
+    end
+end
+
+"""
+    bus_precedence!(before!, process, load_step, successors, bus, include_inputs, include_outputs;
+                    bus_description)
+
+Add the execution requirements resulting from energy flows and priorities at a bus.
+Only inputs or outputs that can influence each other during energy distribution
+are considered to compete (see `bus_allocation_dependencies`). If both components
+have access to an unrestricted grid on the respective side, the additional
+requirement due to competition is omitted.
+
+An input priority does not require the process step of a source with a firm offer
+to precede the process step of a lower-priority transformer. In that case, add
+requirements for the transformer to know the actual demand of downstream transformers.
+
+# Arguments
+- `before!`: Function for adding a weighted execution requirement and its reason
+- `process`: Function returning the index of a component's process step (0 if absent)
+- `load_step`: Function returning the index of a component's load step (0 if absent)
+- `successors`: Mapping of downstream transformer process indexes per transformer process index
+- `bus`: The bus or proxy bus to be evaluated
+- `include_inputs::Bool`: Whether to add requirements due to input priorities
+- `include_outputs::Bool`: Whether to add requirements due to output priorities
+- `bus_description`: Names of the original bus or interconnected busses for the warning message
+"""
+function bus_precedence!(before!, process, load_step, successors, bus, include_inputs, include_outputs;
+                         bus_description="bus '$(bus.uac)'")
+    inputs, outputs = bus.input_interfaces, bus.output_interfaces
+
+    # first consider the actual energy flows, independently of the bus priorities
+    for (input, output) in bus.input_output_rows_iteration
+        if !usable_bus_cell(input, output)
+            continue
+        end
+        flow_precedence!(before!, process, load_step, successors, input.source, output.target;
+                         connection="connection via $bus_description")
+    end
+
+    # keep the charging priorities if a postponed producer also delays a load step
+    previous_load = 0
+    for interface in outputs
+        storage = interface.target
+        storage.sys_function === EnergySystems.sf_storage || continue
+        before!(previous_load, load_step(storage), _OOO_OUTPUT_PRIORITY,
+                "Storage charging order derived from the output priorities at $bus_description.")
+        previous_load = load_step(storage)
+    end
+    if !include_inputs && !include_outputs
+        return
+    end
+
+    paths = bus_allocation_dependencies(bus)
+
+    # determine dependencies between transformer consumers due to output priorities
+    for j in eachindex(outputs)
+        target = outputs[j].target
+        target.sys_function === EnergySystems.sf_transformer || continue
+        for k in paths.consumers[j]
+            k == j && continue
+            other = outputs[k].target
+            other.sys_function === EnergySystems.sf_transformer || continue
+            k in paths.can_import && j in paths.can_import && continue
+            # if only the input priorities are being reordered, preserve the
+            # output priorities already satisfied by the current order
+            if include_outputs || process(other) < process(target)
+                before!(process(other), process(target), _OOO_OUTPUT_PRIORITY,
+                        "Execution order derived from the output priorities at $bus_description.")
             end
         end
     end
+    if !include_inputs
+        return
+    end
+
+    # determine dependencies between producers due to input priorities
+    for i in eachindex(inputs)
+        source = inputs[i].source
+        # fixed sources are already scheduled ahead of variable producers in the base order
+        source.sys_function === EnergySystems.sf_fixed_source && continue
+        is_transformer = source.sys_function === EnergySystems.sf_transformer
+        needs_demand = false
+        firm_sources = String[]
+        for k in paths.suppliers[i]
+            k == i && continue
+            other = inputs[k].source
+            other.uac == source.uac && continue
+            k in paths.can_export && i in paths.can_export && continue
+
+            # the bus can already account for a firm offer when determining the
+            # remaining demand of the transformer, without executing the source first
+            if is_transformer && has_firm_offer(other, bus)
+                needs_demand = true
+                push!(firm_sources, other.uac)
+                continue
+            end
+            other.sys_function === EnergySystems.sf_fixed_source && continue
+
+            # a secondary output shares its process step with the primary output.
+            # if another producer is between these outputs, retain the primary priority.
+            if inputs[i].is_secondary_interface &&
+               any(p -> inputs[p].source === source && !inputs[p].is_secondary_interface,
+                   paths.suppliers[k])
+                continue
+            end
+            before!(process(other), process(source), _OOO_INPUT_PRIORITY,
+                    "Execution order derived from the input priorities at $bus_description.")
+        end
+
+        # the transformer should know the actual downstream demand if the higher-priority
+        # offer is taken into account without processing that source first. Do not reverse
+        # an intentional supply-first branch merely because its producer has a lower priority.
+        if needs_demand
+            firm_source_names = join(unique(firm_sources), ", ")
+            for j in paths.via_input[i]
+                target = outputs[j].target
+                target.sys_function === EnergySystems.sf_transformer || continue
+                before!(process(target), process(source), _OOO_DEMAND,
+                        "Determine downstream energy demand before production at $bus_description, " *
+                        "taking into account the known offer of higher-priority source(s) $firm_source_names.")
+            end
+        end
+    end
+end
+
+"""
+    warn_priority_cycle(steps, edges, removed_edge, reasons)
+
+Log a conflict between execution requirements in a form that can be understood
+without knowledge of the internal graph or the source code. List the requirements
+forming the cycle, their origin, and the requirement removed to resolve this cycle.
+The warning describes an execution conflict, not a detected energetic error.
+
+# Arguments
+- `steps`: Step instructions in the original order
+- `edges`: Directed edges of the detected cycle
+- `removed_edge`: Edge selected for removal
+- `reasons`: Descriptions of all requirements associated with each edge
+"""
+function warn_priority_cycle(steps, edges, removed_edge, reasons)
+    # explain operations using component names and distinguish charging from processing
+    function describe_step(idx)
+        uac, operation = steps[idx]
+        if operation === EnergySystems.s_load
+            return "charge storage '$uac'"
+        elseif operation === EnergySystems.s_process
+            return "process component '$uac'"
+        end
+        return "$operation of component '$uac'"
+    end
+
+    message = IOBuffer()
+    println(message, "Conflicting bus dependencies in the automatic order of operations.")
+    println(message, "The following execution requirements cannot all be fulfilled:")
+    for (first_idx, second_idx) in reverse(edges)
+        println(message, "  - First $(describe_step(first_idx)), then $(describe_step(second_idx)).")
+        for reason in get(reasons, (first_idx, second_idx), String[])
+            println(message, "      $reason")
+        end
+    end
+
+    first_idx, second_idx = removed_edge
+    println(message, "Resolution (relax an execution requirement with the lowest precedence in this cycle):")
+    println(message,
+            "  The requirement to $(describe_step(first_idx)) before " *
+            "$(describe_step(second_idx)) is not enforced, so that the other requirements " *
+            "of this cycle can be considered.")
+    println(message, "  The configured bus priorities and permitted energy flows remain unchanged.")
+    println(message,
+            "  The potential steps and the energy distribution at the busses may still " *
+            "lead to correct simulation results. This warning alone does not indicate an energetic error.")
+    print(message,
+          "Recommended action: Check the energy flows, energy balances and intended energy distribution " *
+          "of the affected components and busses. If the results are as intended, no change to the input " *
+          "is necessary. If not, review the connections and bus priorities, and check the order of " *
+          "operations in the auxiliary information (if enabled).")
+    @warn String(take!(message))
+end
+
+"""
+    break_priority_cycle!(remaining, parents, children, weights, steps, reasons)
+
+Resolve a cycle in the graph of execution requirements by removing its weakest edge.
+Follow the predecessors of an unscheduled step until a previously visited step
+is encountered. If several requirements of the cycle have the same weight, prefer
+the original order of operations and then use the original step indexes to break
+the tie. The configured bus priorities are not changed.
+
+# Arguments
+- `remaining`: Indexes of the steps not yet scheduled
+- `parents`: Sets of remaining predecessors per step
+- `children`: Sets of successors per step
+- `weights`: Mapping of edges to their weights
+- `steps`: Step instructions in the original order
+- `reasons`: Descriptions of the requirements associated with each edge
+# Returns
+- `Int`: Index of the step from which a predecessor was removed
+"""
+function break_priority_cycle!(remaining, parents, children, weights, steps,
+                               reasons=Dict{Tuple{Int,Int},Vector{String}}())
+    path = Int[]
+    node = first(remaining)
+    seen = Dict{Int,Int}()
+    while !haskey(seen, node)
+        push!(path, node)
+        seen[node] = length(path)
+        node = first(parents[node])
+    end
+    cycle = path[seen[node]:end]
+    push!(cycle, node)
+    edges = [(cycle[i + 1], cycle[i]) for i in 1:(length(cycle) - 1)]
+    a, b = argmin(e -> (weights[e], e[1] < e[2], e), edges)
+    warn_priority_cycle(steps, edges, (a, b), reasons)
+    delete!(parents[b], a)
+    delete!(children[a], b)
+    return b
+end
+
+"""
+    process_precedence_order(steps, weights, reasons)
+
+Determine a common order of the simulation steps by topological sorting of the
+execution requirements. Preserve the initial order as far as possible by postponing
+a step only if a required predecessor is not yet scheduled at its original position.
+Steps without a reason to be postponed retain their relative order with other such steps.
+The original step indexes, rather than component names, are used to resolve ties.
+
+In the case of a cyclic dependency, remove the weakest requirement of the cycle
+(see `break_priority_cycle!`) and continue the sorting.
+
+# Arguments
+- `steps`: Step instructions in the original order
+- `weights`: Mapping of directed edges (predecessor index, successor index) to their weights
+- `reasons`: Descriptions of the requirements associated with each edge (used for warnings)
+# Returns
+- `Vector{Int}`: Indexes of the original steps in their new order, or
+- `nothing`: If all requirements are already fulfilled in the original order
+"""
+function process_precedence_order(steps, weights, reasons=Dict{Tuple{Int,Int},Vector{String}}())
+    if all(e -> e[1] < e[2], keys(weights))
+        return
+    end
+    n = length(steps)
+    parents = [BitSet() for _ in 1:n]
+    children = [BitSet() for _ in 1:n]
+    remaining = BitSet()
+    for (a, b) in keys(weights)
+        push!(parents[b], a)
+        push!(children[a], b)
+        push!(remaining, a)
+        push!(remaining, b)
+    end
+    ready = BitSet(i for i in remaining if isempty(parents[i]))
+    # earliest[i] is the original position at which step i can be scheduled.
+    # steps postponed to the same position are appended in topological order.
+    earliest = collect(1:n)
+    after = [Int[] for _ in 1:n]
+    while !isempty(remaining)
+        if isempty(ready)
+            b = break_priority_cycle!(remaining, parents, children, weights, steps, reasons)
+            isempty(parents[b]) && push!(ready, b)
+            continue
+        end
+        a = first(ready)
+        delete!(ready, a)
+        delete!(remaining, a)
+        if earliest[a] > a
+            push!(after[earliest[a]], a)
+        end
+        for b in children[a]
+            earliest[b] = max(earliest[b], earliest[a])
+            delete!(parents[b], a)
+            isempty(parents[b]) && push!(ready, b)
+        end
+    end
+
+    # reconstruct the complete order, including steps not participating in the graph
+    order = Int[]
+    for i in 1:n
+        earliest[i] == i && push!(order, i)
+        append!(order, after[i])
+    end
+    return order
+end
+
+"""
+    deferred_potentials(steps, order, positions, successors, transformers)
+
+Determine additional potential steps required due to newly reversed process
+dependencies between connected transformers. A producer with a minimum part load
+may have calculated its potential before the consumer reduced its request.
+If the new process order places the consumer first, the earlier offer may need to
+be recalculated before the first downstream process step that depends on it.
+
+Propagate the necessary recalculations along transformer connections whose consumers
+are processed before the producers. As the process positions strictly decrease along
+these connections, the propagation terminates even in systems with circular energy flows.
+
+# Arguments
+- `steps`: Step instructions in the original order
+- `order`: Indexes of the original steps in their new order
+- `positions`: Mapping of step instructions to their original indexes
+- `successors`: Mapping of downstream transformer process indexes per transformer process index
+- `transformers`: Mapping of transformer UACs to components
+# Returns
+- `Dict{Int,Vector{String}}`: Additional potential steps (by component UAC), to be
+  inserted before the indicated position in the new order
+"""
+function deferred_potentials(steps, order, positions, successors, transformers)
+    # translate original step indexes into positions in the new order
+    pos = invperm(order)
+    first_use = copy(pos)
+    refresh = BitSet()
+    potential(i) = get(positions, (steps[i][1], EnergySystems.s_potential), 0)
+    # determine the earliest dependent process step and identify offers to recalculate
+    for a in order
+        haskey(successors, a) || continue
+        for b in successors[a]
+            pos[b] < pos[a] || continue
+            first_use[a] = min(first_use[a], first_use[b])
+        end
+        # a and b are indexes in the original order. only recalculate an offer
+        # for a newly reversed connection if a more recent potential of the consumer
+        # is available before the offer is first needed.
+        for b in successors[a]
+            if a < b && pos[b] < pos[a] && 0 < potential(a) < potential(b) &&
+               pos[potential(b)] < first_use[a] &&
+               EnergySystems.component_has_minimum_part_load(transformers[steps[a][1]])
+                push!(refresh, a)
+                break
+            end
+        end
+    end
+
+    # propagate the recalculations downstream in the opposite direction of the process order
+    extra = Dict{Int,Vector{String}}()
+    for a in reverse(order)
+        a in refresh || continue
+        first_use[a] < pos[a] || continue  # terminal consumer re-evaluates in process
+        push!(get!(Vector{String}, extra, first_use[a]), steps[a][1])
+        for b in successors[a]
+            pos[b] < pos[a] && push!(refresh, b)
+        end
+    end
+    return extra
+end
+
+"""
+    reorder_process_steps(simulation_order, components_by_function; include_inputs, include_outputs)
+
+Reorder the process and load steps based on the energy flow dependencies and the
+input and output priorities of the busses.
+
+First, determine all requirements for the entire energy system without changing
+the order, as a component can be a producer at one bus and a consumer at another.
+For interconnected busses, use the proxy bus including its energy flow matrix.
+Then determine a common order fulfilling the requirements as far as possible,
+retaining the original order where no additional requirements apply.
+Finally, check whether additional potential steps are needed due to reversed transformer 
+dependencies or to maintain the required potential-process sequence of transformers with
+secondary interfaces. 
+
+# Arguments
+- `simulation_order`: A global parameter holding the simulation order
+- `components_by_function`: The mapping of component functions
+- `include_inputs::Bool`: Whether to consider requirements from bus input priorities
+- `include_outputs::Bool`: Whether to consider requirements from bus output priorities
+"""
+function reorder_process_steps(simulation_order, components_by_function; include_inputs, include_outputs)
+    # use indexes in the execution order (1 is the first step), not the numerical priorities
+    slots = sortperm(simulation_order; by=first, rev=true)
+    steps = [simulation_order[i][2] for i in slots]
+    positions = Dict(step => i for (i, step) in enumerate(steps))
+    process(unit) = get(positions, (unit.uac, EnergySystems.s_process), 0)
+    load_step(unit) = get(positions, (unit.uac, EnergySystems.s_load), 0)
+    weights = Dict{Tuple{Int,Int},Int}()
+    reasons = Dict{Tuple{Int,Int},Vector{String}}()
+    successors = Dict{Int,BitSet}()
+
+    # the same requirement can originate from more than one bus or energy flow.
+    # retain the strongest weight for sorting, but all distinct reasons for diagnostics.
+    function before!(first_idx, second_idx, weight, reason)
+        if first_idx == 0 || second_idx == 0 || first_idx == second_idx
+            return
+        end
+        edge = (first_idx, second_idx)
+        weights[edge] = max(get(weights, edge, 0), weight)
+        edge_reasons = get!(Vector{String}, reasons, edge)
+        if !(reason in edge_reasons)
+            push!(edge_reasons, reason)
+        end
+    end
+
+    # a storage has to discharge before it can be charged
+    for unit in components_by_function[5]
+        before!(process(unit), load_step(unit), _OOO_EXISTING_FLOW,
+                "Discharge the storage before charging it.")
+    end
+
+    # first collect dependencies due to direct connections between components
+    for group in (4, 5, 6), unit in components_by_function[group]
+        for interface in values(unit.output_interfaces)
+            (interface === nothing || interface.target === nothing) && continue
+            interface.target.sys_function === EnergySystems.sf_bus && continue
+            flow_precedence!(before!, process, load_step, successors, unit, interface.target)
+        end
+    end
+    # use the names from the input file when reporting dependencies of a proxy bus
+    proxy_busses = Dict{String,Vector{String}}()
+    for bus in components_by_function[3]
+        if bus.proxy !== nothing
+            push!(get!(Vector{String}, proxy_busses, bus.proxy.uac), bus.uac)
+        end
+    end
+
+    # collect bus dependencies using only single busses and the proxy of connected busses
+    for bus in components_by_function[3]
+        if bus.proxy !== nothing
+            continue
+        end
+        bus_description = if haskey(proxy_busses, bus.uac)
+            "interconnected busses " * join(["'$uac'" for uac in proxy_busses[bus.uac]], ", ")
+        else
+            "bus '$(bus.uac)'"
+        end
+        bus_precedence!(before!, process, load_step, successors, bus, include_inputs, include_outputs;
+                        bus_description=bus_description)
+    end
+
+    # determine the common order without modifying the original simulation order
+    order = process_precedence_order(steps, weights, reasons)
+    if order === nothing
+        return
+    end
+
+    # determine additional potential steps and transfer the new order into priorities
+    transformers = Dict(unit.uac => unit for unit in components_by_function[4])
+    extra = deferred_potentials(steps, order, positions, successors, transformers)
+    ranks = [simulation_order[i][1] for i in slots]
+    inserted = 0
+    previous = nothing
+    for (i, old) in enumerate(order)
+        if haskey(extra, i)
+            for uac in extra[i]
+                previous = (uac, EnergySystems.s_potential)
+                push!(simulation_order, [ranks[i] - inserted, previous])
+                inserted += 1
+            end
+        end
+        uac, op = steps[old]
+        # keep the original offer available to other components. a transformer with
+        # linked interfaces also needs a potential step directly before its process step
+        if op === EnergySystems.s_process && haskey(transformers, uac) &&
+           component_has_secondary_interface(transformers[uac]) &&
+           previous != (uac, EnergySystems.s_potential)
+            push!(simulation_order, [ranks[i] - inserted, (uac, EnergySystems.s_potential)])
+            inserted += 1
+        end
+        simulation_order[slots[old]][1] = ranks[i] - inserted
+        previous = steps[old]
+    end
+    return nothing
+end
+
+"""
+    reorder_for_input_priorities(simulation_order, components, components_by_function)
+
+Reorder the process steps according to the input priorities of the busses while
+retaining energy flow dependencies and already fulfilled output priorities.
+The requirements are evaluated using the actual energy distribution paths,
+including proxy busses and custom cell orders.
+
+This function is kept for compatibility with the existing tests. The automatic
+determination of the order of operations considers the input and output priorities
+together in `reorder_process_steps`.
+
+# Arguments
+- `simulation_order`: A global parameter holding the simulation order
+- `components`: All components of the current energy system
+- `components_by_function`: The mapping of component functions
+"""
+function reorder_for_input_priorities(simulation_order, components, components_by_function)
+    reorder_process_steps(simulation_order, components_by_function; include_inputs=true, include_outputs=false)
 end
 
 function has_grid_supply(bus, output_interface_uac)
@@ -2832,93 +3469,29 @@ function reorder_control_steps(simulation_order, components)
 end
 
 """
-    reorder_transformer_for_output_priorities(simulation_order, components, components_by_function)
-
-Reorder transformers connected to a bus so they match the output priority defined on that bus.
-This does not apply, if there is a grid input to the bus and the connection is allowed to 
-the output transformers. This does not take into account any attributes like temperatures that deny the 
-energy flow. Up to now, grids do not have any attributes, so that doesn't matter.
-But, the energy flow matrix of the bus is taken into account.
-
-# Arguments
--`simulation_order`: A global parameter holding the simulation order
--`components`: All components of the current energy system
--`components_by_function`: The mapping of component functions
-"""
-function reorder_transformer_for_output_priorities(simulation_order, components, components_by_function)
-    # for every bus except for those with proxies...
-    for bus in values(components_by_function[3])
-        if bus.proxy !== nothing
-            continue
-        end
-        # ...for each transformer in the bus' output priority...
-        for own_idx in 1:length(bus.connectivity.output_order)
-            own_uac = bus.connectivity.output_order[own_idx]
-            if bus.balance_table_outputs[own_uac].target.sys_function !== EnergySystems.sf_transformer
-                continue
-            end
-            # ...make sure every transformer following after...
-            for other_idx in (own_idx + 1):length(bus.connectivity.output_order)
-                other_uac = bus.connectivity.output_order[other_idx]
-                if bus.balance_table_outputs[other_uac].target.sys_function !== EnergySystems.sf_transformer
-                    continue
-                end
-                #(...if there is a connected grid with an allowed connection to both transformers...)
-                #(...then the order doesn't matter as the transformers can get their required energy anyway)
-                if has_grid_supply(bus, own_uac) &&
-                   has_grid_supply(bus, other_uac)
-                    continue
-                end
-                # ...is of a lower priority in process
-                place_one_lower!(simulation_order,
-                                 (own_uac, EnergySystems.s_process),
-                                 (other_uac, EnergySystems.s_process))
-            end
-        end
-    end
-end
-
-"""
     reorder_distribution_of_busses(simulation_order, components, components_by_function)
 
 Reorder the distribution of busses so that for chains of busses, larger than one, the proxy
 bus for that chain is distributed first.
 """
 function reorder_distribution_of_busses(simulation_order, components, components_by_function)
-    non_proxy_busses = [c for c in components_by_function[3] if !startswith(c.uac, "Proxy")]
-    for bus_chain in find_chains(non_proxy_busses, EnergySystems.sf_bus)
-        # for a single bus we don't need to do anything. for chains we use the proxy
-        if length(bus_chain) <= 1
-            continue
-        end
-        bus = first(bus_chain)
-        proxy_bus = bus.proxy !== nothing ? bus.proxy : bus
-
-        # for principal busses in the chain, place their distribute step after that of the
-        # proxy bus. the order of the principals within themselves doesn't matter, but it
-        # should be deterministic for testing and debugging purposes, hence the sorting
-        for principal in sort(collect(bus_chain); by=c -> c.uac)
-            place_one_lower!(simulation_order,
-                             (proxy_bus.uac, EnergySystems.s_distribute),
-                             (principal.uac, EnergySystems.s_distribute))
-        end
+    for bus in components_by_function[3]
+        bus.proxy === nothing && continue
+        place_one_lower!(simulation_order,
+                         (bus.proxy.uac, EnergySystems.s_distribute),
+                         (bus.uac, EnergySystems.s_distribute))
     end
 end
 
 """
     reorder_storage_loading(simulation_order, components, components_by_function)
 
-Reorder components such the loading (and unloading) of storages follows the priorities on
-busses, including communication across connected busses.
+Arrange storage loads on each effective bus. The common priority pass retains
+the charge order if a process required by one of the loads is postponed.
 """
 function reorder_storage_loading(simulation_order, components, components_by_function)
-    non_proxy_busses = [c for c in components_by_function[3] if !startswith(c.uac, "Proxy")]
-    for bus_chain in find_chains(non_proxy_busses, EnergySystems.sf_bus)
-        # for a single bus we use the bus itself, for chains we use the proxy
-        bus = first(bus_chain)
-        if length(bus_chain) > 1 && bus.proxy !== nothing
-            bus = bus.proxy
-        end
+    for bus in components_by_function[3]
+        bus.proxy === nothing || continue
 
         # identify first input and output storage
         output_storages = [i.target for i in bus.output_interfaces
@@ -2968,75 +3541,27 @@ function reorder_storage_loading(simulation_order, components, components_by_fun
             end
         end
 
-        # same as above, but for inputs and the process step
-        # this is done in reorder_for_input_priorities()
+        # The common process graph handles discharge priorities.
     end
 end
 
 """
     reorder_src_snk_connected_to_transformer(simulation_order, components, components_by_function)
 
-Handle process/load steps of flexible sinks, flexible sources and storages that are connected to a transformer (directly 
-or via one ore more buses) and may be between the potential and produce of the connected transformer:
-- Ensure that flexible sources and storages have their process-step after the process step of the connected transformers. 
-- Ensure that flexible sinks and storages have their load/process-step after the process step of the connected transformers.
+Reorder the process and load steps according to the energy flow dependencies
+between connected components, including the charging order of storages.
+
+This function is kept for compatibility with callers arranging the components
+in separate steps. The automatic determination of the order of operations considers
+these dependencies together with the respective bus priorities in `reorder_process_steps`.
 
 # Arguments
--`simulation_order`: A global parameter holding the simulation order
--`components`: All components of the current energy system
--`components_by_function`: The mapping of component functions
+- `simulation_order`: A global parameter holding the simulation order
+- `components`: All components of the current energy system
+- `components_by_function`: The mapping of component functions
 """
 function reorder_src_snk_connected_to_transformer(simulation_order, components, components_by_function)
-    # flexible source, storages
-    sources_to_consider = vcat((values(components_by_function[i]) for i in (6, 5))...)
-    # flexible sink, storages
-    sinks_to_consider = vcat((values(components_by_function[i]) for i in (7, 5))...)
-
-    # For every flexible source/storage directly connected to a transformer...
-    for source in sources_to_consider
-        if hasproperty(source, :m_heat_out)
-            source_medium = source.m_heat_out
-        elseif hasproperty(source, :m_el_out)
-            source_medium = source.m_el_out
-        else
-            source_medium = source.medium
-        end
-
-        connected_target_transformer = get_connected_transformer(source.output_interfaces[source_medium],
-                                                                 "output")
-        for connected_transformer in connected_target_transformer
-            # make sure the process of the source/storage comes after the process of the connected transformer.
-            place_one_lower!(simulation_order,
-                             (connected_transformer.uac, EnergySystems.s_process),
-                             (source.uac, EnergySystems.s_process);
-                             force=false)
-        end
-    end
-
-    # For every flexible sink/storage directly connected to a transformer...
-    for sink in sinks_to_consider
-        if hasproperty(sink, :regeneration) && !sink.regeneration
-            # skip components with deactivated input interfaces (geothermal heat collector, geothermal probes)
-            continue
-        end
-        if hasproperty(sink, :m_heat_in)
-            sink_medium = sink.m_heat_in
-        elseif hasproperty(sink, :m_el_in)
-            sink_medium = sink.m_el_in
-        else
-            sink_medium = sink.medium
-        end
-
-        sink_step = sink.sys_function === EnergySystems.sf_storage ? EnergySystems.s_load : EnergySystems.s_process
-        connected_source_transformer = get_connected_transformer(sink.input_interfaces[sink_medium], "input")
-        for connected_transformer in connected_source_transformer
-            # make sure the process/load of the sink/storage comes after the process of the connected transformer
-            place_one_lower!(simulation_order,
-                             (connected_transformer.uac, EnergySystems.s_process),
-                             (sink.uac, sink_step);
-                             force=false)
-        end
-    end
+    reorder_process_steps(simulation_order, components_by_function; include_inputs=false, include_outputs=false)
 end
 
 """

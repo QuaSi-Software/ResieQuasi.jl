@@ -6,61 +6,59 @@ using ResieQuasi.EnergySystems
 include("../test_util.jl")
 
 function test_ooo_storage_loading_switch()
-    components_config = OrderedDict{String,Any}(
-        "TST_GRI_01" => Dict{String,Any}(
-            "type" => "GridSupply",
-            "medium" => "m_c_g_natgas",
-            "output_refs" => ["TST_GBO_01"],
-        ),
-        "TST_GRI_02" => Dict{String,Any}(
-            "type" => "GridSupply",
-            "medium" => "m_c_g_natgas",
-            "output_refs" => ["TST_GBO_02"],
-        ),
-        "TST_GBO_01" => Dict{String,Any}(
-            "type" => "FuelBoiler",
-            "m_fuel_in" => "m_c_g_natgas",
-            "output_refs" => ["TST_BUS_01"],
-            "power_th" => 40000,
-            "efficiency_fuel_in" => "const:1.0",
-        ),
-        "TST_GBO_02" => Dict{String,Any}(
-            "type" => "FuelBoiler",
-            "m_fuel_in" => "m_c_g_natgas",
-            "output_refs" => ["TST_BUS_01"],
-            "power_th" => 40000,
-            "efficiency_fuel_in" => "const:1.0",
-        ),
-        "TST_BUS_01" => Dict{String,Any}(
-            "type" => "Bus",
-            "medium" => "m_h_w_ht1",
-            "connections" => Dict{String,Any}(
-                "input_order" => ["TST_GBO_01",
-                                  "TST_BFT_01",
-                                  "TST_GBO_02"],
-                "output_order" => ["TST_DEM_01",
-                                   "TST_BFT_01"],
-                "energy_flow" => [[1, 1],
-                                  [1, 0],
-                                  [1, 0]],
-            ),
-        ),
-        "TST_BFT_01" => Dict{String,Any}(
-            "type" => "BufferTank",
-            "output_refs" => ["TST_BUS_01"],
-            "model_type" => "ideally_stratified",
-            "capacity" => 40000,
-            "initial_load" => 0,
-        ),
-        "TST_DEM_01" => Dict{String,Any}(
-            "type" => "Demand",
-            "medium" => "m_h_w_ht1",
-            "output_refs" => [],
-            "energy_profile_file_path" => "./profiles/tests/demand_heating_energy.prf",
-            "temperature_profile_file_path" => "./profiles/tests/demand_heating_temperature.prf",
-            "scale" => 1000,
-        ),
-    )
+    components_config = OrderedDict{String,Any}("TST_GRI_01" => Dict{String,Any}(
+                                                                    "type" => "GridSupply",
+                                                                    "medium" => "m_c_g_natgas",
+                                                                    "output_refs" => ["TST_GBO_01"],
+                                                                ),
+                                                "TST_GRI_02" => Dict{String,Any}(
+                                                                    "type" => "GridSupply",
+                                                                    "medium" => "m_c_g_natgas",
+                                                                    "output_refs" => ["TST_GBO_02"],
+                                                                ),
+                                                "TST_GBO_01" => Dict{String,Any}(
+                                                                    "type" => "FuelBoiler",
+                                                                    "m_fuel_in" => "m_c_g_natgas",
+                                                                    "output_refs" => ["TST_BUS_01"],
+                                                                    "power_th" => 40000,
+                                                                    "efficiency_fuel_in" => "const:1.0",
+                                                                ),
+                                                "TST_GBO_02" => Dict{String,Any}(
+                                                                    "type" => "FuelBoiler",
+                                                                    "m_fuel_in" => "m_c_g_natgas",
+                                                                    "output_refs" => ["TST_BUS_01"],
+                                                                    "power_th" => 40000,
+                                                                    "efficiency_fuel_in" => "const:1.0",
+                                                                ),
+                                                "TST_BUS_01" => Dict{String,Any}(
+                                                                    "type" => "Bus",
+                                                                    "medium" => "m_h_w_ht1",
+                                                                    "connections" => Dict{String,Any}(
+                                                                                         "input_order" => ["TST_GBO_01",
+                                                                                                           "TST_BFT_01",
+                                                                                                           "TST_GBO_02"],
+                                                                                         "output_order" => ["TST_DEM_01",
+                                                                                                            "TST_BFT_01"],
+                                                                                         "energy_flow" => [[1, 1],
+                                                                                                           [1, 0],
+                                                                                                           [1, 0]],
+                                                                                     ),
+                                                                ),
+                                                "TST_BFT_01" => Dict{String,Any}(
+                                                                    "type" => "BufferTank",
+                                                                    "output_refs" => ["TST_BUS_01"],
+                                                                    "model_type" => "ideally_stratified",
+                                                                    "capacity" => 40000,
+                                                                    "initial_load" => 0,
+                                                                ),
+                                                "TST_DEM_01" => Dict{String,Any}(
+                                                                    "type" => "Demand",
+                                                                    "medium" => "m_h_w_ht1",
+                                                                    "output_refs" => [],
+                                                                    "energy_profile_file_path" => "./profiles/tests/demand_heating_energy.prf",
+                                                                    "temperature_profile_file_path" => "./profiles/tests/demand_heating_temperature.prf",
+                                                                    "scale" => 1000,
+                                                                ))
 
     expected = [("TST_DEM_01", EnergySystems.s_reset),
                 ("TST_BUS_01", EnergySystems.s_reset),
@@ -81,8 +79,8 @@ function test_ooo_storage_loading_switch()
                 ("TST_GBO_01", EnergySystems.s_potential),
                 ("TST_GBO_02", EnergySystems.s_potential),
                 ("TST_GBO_01", EnergySystems.s_process),
-                ("TST_BFT_01", EnergySystems.s_process),
                 ("TST_GBO_02", EnergySystems.s_process),
+                ("TST_BFT_01", EnergySystems.s_process),
                 ("TST_BFT_01", EnergySystems.s_load),
                 ("TST_GRI_01", EnergySystems.s_process),
                 ("TST_GRI_02", EnergySystems.s_process),
